@@ -134,9 +134,9 @@ export const OFFICIAL_MISSIONS_2026: OfficialMissionSeed[] = [
     sequenceOrder: 3,
     title: 'Tutu na prática',
     description:
-      'Faça uma pergunta ao Tutu sobre organização financeira. Depois, conte qual foi sua pergunta e o que aprendeu com a resposta.',
+      'Faça uma pergunta ao Tutu sobre organização financeira e envie um print da interação com o Tutu.',
     completionCriteria:
-      'Evidência obrigatória: resposta em texto relatando sua pergunta ao Tutu e o que aprendeu.',
+      'Evidência obrigatória: print da interação com o Tutu. Restrição: não exponha dados financeiros ou informações pessoais sensíveis.',
     startupId: 'st-ex-devedor-2026',
     startupName: 'Ex Devedor',
     category: 'Experimentação',
@@ -144,7 +144,8 @@ export const OFFICIAL_MISSIONS_2026: OfficialMissionSeed[] = [
     timerMinutes: 4,
     estimatedTime: '4 min',
     requiresEvidence: true,
-    evidenceType: 'text',
+    evidenceType: 'print',
+    externalLink: 'https://tutu.exdevedor.com/login',
     active: true,
   },
 

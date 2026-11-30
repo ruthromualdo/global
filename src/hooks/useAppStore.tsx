@@ -95,6 +95,8 @@ interface AppStoreContextValue {
     phone: string;
     password?: string;
     acceptedTerms: boolean;
+    privacyNoticeAccepted: boolean;
+    privacyNoticeVersion?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   completeMissionInstant: (missionId: string) => void;
   startMission: (missionId: string) => Promise<{
@@ -435,6 +437,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     phone: string;
     password?: string;
     acceptedTerms: boolean;
+    privacyNoticeAccepted: boolean;
+    privacyNoticeVersion?: string;
   }): Promise<{ ok: boolean; error?: string }> => {
     const res = await authService.registerDemo(payload);
     if (!res.ok || !res.user) {

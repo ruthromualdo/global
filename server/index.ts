@@ -14,7 +14,9 @@ import {
   compactCircuitSequencesInDb,
   DAILY_AWARD_DAYS,
   computeLiveDailyRanking,
+  CURRENT_PRIVACY_NOTICE_VERSION,
   db,
+  validatePrivacyNoticeAcceptance,
   DB_FILE_PATH,
   DEFAULT_MISSION_TIMER_MINUTES,
   deleteEvidenceFileIfExists,
@@ -30,6 +32,7 @@ import {
   getPublicRankingFromDb,
   hasOfficialCircuitStartedInDb,
   initializeDatabase,
+  isMissionBeforeAvailableFrom,
   mapEventSettingsRow,
   mapGovernancePlanRow,
   mapHomologationRow,
@@ -446,6 +449,8 @@ function getParticipantMissionsFromDb(participant: ReturnType<typeof mapParticip
       computedStatus = 'Concluída';
     } else if (seq > 1 && !completedTrackSeqs.has(`${trackKey}:${seq - 1}`)) {
       computedStatus = 'Bloqueada';
+    } else if (isMissionBeforeAvailableFrom(mRow.available_from).blocked) {
+      computedStatus = 'Bloqueada';
     } else {
       const pmStatus = pm ? String(pm.status) : 'Disponível';
       if (pmStatus === 'Aguardando validação') {
@@ -457,25 +462,36 @@ function getParticipantMissionsFromDb(participant: ReturnType<typeof mapParticip
       }
     }
 
-    const durationSeconds = pm?.duration_seconds
+    const isTimerEnabled = m.timerEnabled !== false;
+    const durationSeconds = !isTimerEnabled
+      ? 0
+      : pm?.duration_seconds
       ? Number(pm.duration_seconds)
       : getMissionConfiguredDurationSeconds(m.id);
-    const startedAtMs = pm?.started_at_ms ? Number(pm.started_at_ms) : null;
+    const startedAtMs = isTimerEnabled && pm?.started_at_ms ? Number(pm.started_at_ms) : null;
     const submittedAtMs = pm?.submitted_at_ms ? Number(pm.submitted_at_ms) : null;
-    const targetEndAtMs = pm?.target_end_at_ms
+    const targetEndAtMs = !isTimerEnabled
+      ? null
+      : pm?.target_end_at_ms
       ? Number(pm.target_end_at_ms)
       : (startedAtMs ? startedAtMs + durationSeconds * 1000 : null);
     const completedAtMs = pm?.completed_at_ms ? Number(pm.completed_at_ms) : null;
-    const speedBonusAwarded = Number(pm?.speed_bonus_awarded || 0);
+    const speedBonusAwarded = isTimerEnabled ? Number(pm?.speed_bonus_awarded || 0) : 0;
 
     const rawMaxBonus = Number(mRow.max_speed_bonus);
-    const missionMaxBonus = Number.isInteger(rawMaxBonus) && rawMaxBonus >= 0 ? rawMaxBonus : 0;
+    const missionMaxBonus =
+      isTimerEnabled && Number.isInteger(rawMaxBonus) && rawMaxBonus >= 0 ? rawMaxBonus : 0;
     let elapsedSeconds = 0;
     let remainingSeconds = durationSeconds;
     let isExpired = false;
     let potentialSpeedBonus = missionMaxBonus;
 
-    if (isCompleted) {
+    if (!isTimerEnabled) {
+      elapsedSeconds = 0;
+      remainingSeconds = 0;
+      isExpired = false;
+      potentialSpeedBonus = 0;
+    } else if (isCompleted) {
       if (startedAtMs && (submittedAtMs || completedAtMs)) {
         const refEndMs = submittedAtMs ?? completedAtMs!;
         elapsedSeconds = Math.max(0, Math.round((refEndMs - startedAtMs) / 1000));
@@ -755,16 +771,22 @@ function completeSequentialMissionInSql(params: {
     const missionCompletionPoints = Number(rawCompletion);
     const missionMaxSpeedBonus = Number(rawBonus);
 
-    const startedAtMs = pmRow?.started_at_ms ? Number(pmRow.started_at_ms) : null;
+    const missionTimerEnabled =
+      missionRow.timer_enabled === undefined || missionRow.timer_enabled === null
+        ? true
+        : Boolean(missionRow.timer_enabled);
+    const startedAtMs = missionTimerEnabled && pmRow?.started_at_ms ? Number(pmRow.started_at_ms) : null;
     const submittedAtMs = pmRow?.submitted_at_ms ? Number(pmRow.submitted_at_ms) : null;
-    const durationSeconds = pmRow?.duration_seconds
+    const durationSeconds = !missionTimerEnabled
+      ? 0
+      : pmRow?.duration_seconds
       ? Number(pmRow.duration_seconds)
       : getMissionConfiguredDurationSeconds(mission.id);
 
     let elapsedSeconds = 0;
     let speedBonus = 0;
 
-    if (startedAtMs) {
+    if (missionTimerEnabled && startedAtMs && missionMaxSpeedBonus > 0) {
       // Se a evidência foi submetida antes da aprovação administrativa, usa submittedAtMs
       // para que o tempo de espera na fila de validação nunca penalize o participante.
       const effectiveEndMs = submittedAtMs ?? nowMs;
@@ -1789,6 +1811,8 @@ export function registerParticipantInDb(
     phone?: string;
     password?: string;
     role?: string;
+    privacyNoticeAccepted?: boolean;
+    privacyNoticeVersion?: string;
   },
   hooks?: {
     onAfterInsert?: (participantId: string) => void;
@@ -1812,7 +1836,7 @@ export function registerParticipantInDb(
       code: string;
       error: string;
     } {
-  const { name, email, phone, password, role } = payload;
+  const { name, email, phone, password, role, privacyNoticeAccepted, privacyNoticeVersion } = payload;
 
   // Bloqueia tentativa de criar conta já como ADMIN via endpoint de cadastro
   if (role && String(role).toUpperCase() === 'ADMIN') {
@@ -1824,6 +1848,18 @@ export function registerParticipantInDb(
         'Operação bloqueada (HTTP 403): não é permitido atribuir papel ADMIN pelo cadastro de participantes.',
     };
   }
+
+  // Validação obrigatória de ciência do Aviso de Privacidade no cadastro (backend)
+  const privacyCheck = validatePrivacyNoticeAcceptance({
+    privacyNoticeAccepted,
+    privacyNoticeVersion,
+  });
+  if (!privacyCheck.ok) {
+    return privacyCheck;
+  }
+
+  const effectivePrivacyVersion = privacyCheck.version;
+  const privacyNoticeAcceptedAt = privacyCheck.acceptedAt;
 
   // Validação obrigatória de telefone brasileiro (backend)
   const phoneCheck = normalizeAndValidateBrazilianPhone(phone);
@@ -1883,10 +1919,22 @@ export function registerParticipantInDb(
           id, name, nickname, email, phone, password_hash, role, avatar, points, ranking_position,
           completed_missions_count, visited_startups_json,
           registered_at, status, show_nickname_in_public_ranking,
-          allow_activity_notifications, share_startup_interests, is_current_session
-        ) VALUES (?, ?, ?, ?, ?, ?, 'PARTICIPANT', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 1)
+          allow_activity_notifications, share_startup_interests, is_current_session,
+          privacy_notice_accepted, privacy_notice_accepted_at, privacy_notice_version
+        ) VALUES (?, ?, ?, ?, ?, ?, 'PARTICIPANT', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 1, 1, ?, ?)
       `)
-      .run(newId, cleanName, nickname, cleanEmail, normalizedPhone, passwordHash, initials || 'PS', nowStr);
+      .run(
+        newId,
+        cleanName,
+        nickname,
+        cleanEmail,
+        normalizedPhone,
+        passwordHash,
+        initials || 'PS',
+        nowStr,
+        privacyNoticeAcceptedAt,
+        effectivePrivacyVersion
+      );
 
     if (hooks?.onAfterInsert) {
       hooks.onAfterInsert(newId);
@@ -1942,6 +1990,8 @@ app.post('/api/auth/register', registerRateLimiter, (req, res) => {
       phone?: string;
       password?: string;
       role?: string;
+      privacyNoticeAccepted?: boolean;
+      privacyNoticeVersion?: string;
     },
     {
       onAfterInsert: (newId) => {
@@ -2713,6 +2763,9 @@ app.post('/api/missions', requireAdmin, (req, res) => {
       : null;
 
     const newId = `ms-${Date.now()}`;
+    const timerEnabledVal = p.timerEnabled === false ? 0 : 1;
+    const availableFromVal =
+      p.availableFrom && String(p.availableFrom).trim() ? String(p.availableFrom).trim() : null;
     db.prepare(`
       INSERT INTO missions (
         id, title, description, startup_id, startup_name, category,
@@ -2721,8 +2774,8 @@ app.post('/api/missions', requireAdmin, (req, res) => {
         sequence_order, track_id, relative_weight, timer_minutes,
         unlock_points, completion_points, max_speed_bonus,
         requires_evidence, evidence_type, max_video_seconds,
-        allow_shared_evidence, external_link
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        allow_shared_evidence, external_link, available_from, timer_enabled
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       newId,
       p.title,
@@ -2749,7 +2802,9 @@ app.post('/api/missions', requireAdmin, (req, res) => {
       evidenceType,
       parsedMaxVideoSeconds,
       allowSharedEvidence,
-      externalLink
+      externalLink,
+      availableFromVal,
+      timerEnabledVal
     );
 
     // Se for oficial e ativa, compacta a sequência e recalcula os 1.000 pontos
@@ -3086,13 +3141,30 @@ app.put('/api/missions/:id', requireAdmin, (req, res) => {
         : 'photo'
       : null;
 
+    const nextAvailableFrom =
+      u.availableFrom !== undefined
+        ? u.availableFrom && String(u.availableFrom).trim()
+          ? String(u.availableFrom).trim()
+          : null
+        : (current.availableFrom ?? null);
+
+    const nextTimerEnabled =
+      u.timerEnabled !== undefined
+        ? u.timerEnabled === false
+          ? 0
+          : 1
+        : current.timerEnabled === false
+        ? 0
+        : 1;
+
     db.prepare(`
       UPDATE missions
       SET title = ?, description = ?, startup_id = ?, startup_name = ?,
           category = ?, points = ?, estimated_time = ?, status = ?,
           period = ?, completion_criteria = ?, active = ?,
           sequence_order = ?, track_id = ?, relative_weight = ?, timer_minutes = ?,
-          requires_evidence = ?, evidence_type = ?, max_video_seconds = ?
+          requires_evidence = ?, evidence_type = ?, max_video_seconds = ?, available_from = ?,
+          timer_enabled = ?
       WHERE id = ?
     `).run(
       u.title ?? current.title,
@@ -3113,6 +3185,8 @@ app.put('/api/missions/:id', requireAdmin, (req, res) => {
       nextRequiresEvidence,
       nextEvidenceType,
       parsedMaxVideoSeconds,
+      nextAvailableFrom,
+      nextTimerEnabled,
       id
     );
 
@@ -3208,6 +3282,42 @@ function startMissionForParticipant(participantId: string, missionId: string) {
     }
 
     const nowMs = Date.now();
+
+    // BLOQUEIO POR DATA/HORÁRIO DE LIBERAÇÃO (ex.: Check-in liberado apenas durante o workshop)
+    const availabilityCheck = isMissionBeforeAvailableFrom(missionRow.available_from, nowMs);
+    if (availabilityCheck.blocked) {
+      db.exec('ROLLBACK;');
+      return {
+        ok: false,
+        httpStatus: 403,
+        errorCode: 'MISSION_NOT_AVAILABLE_YET',
+        error: `Esta missão estará disponível somente a partir do horário autorizado (${availabilityCheck.availableFromIso}).`,
+      };
+    }
+
+    // Se a missão possui cronômetro desativado (timer_enabled = 0), não exige nem inicia contagem regressiva
+    const isTimerEnabled =
+      missionRow.timer_enabled === undefined || missionRow.timer_enabled === null
+        ? true
+        : Boolean(missionRow.timer_enabled);
+    if (!isTimerEnabled) {
+      db.exec('COMMIT;');
+      return {
+        ok: true as const,
+        mission: {
+          missionId,
+          status: 'Disponível' as const,
+          startedAtMs: null,
+          durationSeconds: 0,
+          targetEndAtMs: null,
+          elapsedSeconds: 0,
+          remainingSeconds: 0,
+          isExpired: false,
+          potentialSpeedBonus: 0,
+          serverTimeMs: nowMs,
+        },
+      };
+    }
 
     // CRONÔMETRO GLOBAL ÚNICO: impede iniciar outra missão enquanto existir uma missão em andamento (não expirada)
     const otherActivePm = db
@@ -3530,8 +3640,22 @@ app.post('/api/missions/:id/complete', requireParticipant, (req: RequestWithAuth
   }
 
   const missionCheck = db
-    .prepare('SELECT id, title, requires_evidence FROM missions WHERE id = ? LIMIT 1')
-    .get(id) as { id: string; title: string; requires_evidence: number } | undefined;
+    .prepare('SELECT id, title, requires_evidence, available_from FROM missions WHERE id = ? LIMIT 1')
+    .get(id) as { id: string; title: string; requires_evidence: number; available_from?: string | null } | undefined;
+
+  if (missionCheck) {
+    const availCheck = isMissionBeforeAvailableFrom(missionCheck.available_from);
+    if (availCheck.blocked) {
+      res.status(403).json({
+        success: false,
+        status: 'MISSION_NOT_AVAILABLE_YET',
+        code: 'MISSION_NOT_AVAILABLE_YET',
+        availableFrom: availCheck.availableFromIso,
+        error: `A missão "${missionCheck.title}" só será liberada no horário autorizado do evento.`,
+      });
+      return;
+    }
+  }
 
   if (missionCheck && Boolean(missionCheck.requires_evidence)) {
     res.status(400).json({
@@ -3717,6 +3841,16 @@ export function submitEvidenceUploadInDb(
       httpStatus: 404,
       code: 'MISSION_NOT_FOUND',
       error: 'Missão não encontrada ou inativa.',
+    };
+  }
+
+  const uploadAvailCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+  if (uploadAvailCheck.blocked) {
+    return {
+      ok: false,
+      httpStatus: 403,
+      code: 'MISSION_NOT_AVAILABLE_YET',
+      error: `Esta missão ainda não foi liberada. Aguarde a data e horário autorizados (${uploadAvailCheck.availableFromIso}).`,
     };
   }
 
@@ -4264,6 +4398,16 @@ export function submitEvidenceBatchInDb(
       httpStatus: 404,
       code: 'MISSION_NOT_FOUND',
       error: 'Missão não encontrada ou inativa.',
+    };
+  }
+
+  const uploadAvailCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+  if (uploadAvailCheck.blocked) {
+    return {
+      ok: false,
+      httpStatus: 403,
+      code: 'MISSION_NOT_AVAILABLE_YET',
+      error: `Esta missão ainda não foi liberada. Aguarde a data e horário autorizados (${uploadAvailCheck.availableFromIso}).`,
     };
   }
 
@@ -5202,6 +5346,16 @@ app.post('/api/validations', (req, res) => {
 
   if (!missionRow) {
     res.status(404).json({ error: 'Missão não encontrada ou inativa.' });
+    return;
+  }
+
+  const valAvailCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+  if (valAvailCheck.blocked) {
+    res.status(403).json({
+      error: `Esta missão ainda não foi liberada. Aguarde a data e horário autorizados (${valAvailCheck.availableFromIso}).`,
+      code: 'MISSION_NOT_AVAILABLE_YET',
+      availableFrom: valAvailCheck.availableFromIso,
+    });
     return;
   }
 

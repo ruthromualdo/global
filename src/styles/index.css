@@ -5,21 +5,21 @@
 
 @layer base {
   :root {
-    /* TOKENS OFICIAIS — AJUSTE DE LUMINOSIDADE (DARK PREMIUM TECH) */
-    --color-tech-bg: #071812;          /* Fundo principal */
-    --color-tech-card: #10271D;        /* Cards */
-    --color-tech-hover: #163527;       /* Hover */
-    --color-tech-medium: #397B55;      /* Verde médio */
-    --color-tech-text: #FFFFFF;        /* Texto principal: Branco puro */
-    --color-tech-secondary: #D0DED4;   /* Texto secundário: Cinza claro */
-    --color-tech-highlight: #DDF8E4;   /* Destaques textuais */
-    --color-tech-mint: #C8FFD2;        /* Botões principais */
-    --color-tech-bright: #E8FFF0;      /* Botões de maior destaque */
-    --color-tech-btn-text: #071812;    /* Texto dos botões */
+    /* TOKENS OFICIAIS — LAVANDA SUAVE, ÍNDIGO E ORQUÍDEA (CONFORTO VISUAL) */
+    --color-tech-bg: #F5F6FC;          /* Fundo lavanda ultra-suave */
+    --color-tech-card: #FFFFFF;        /* Cards branco puro limpo */
+    --color-tech-hover: #FAF9FF;       /* Hover suave lavanda */
+    --color-tech-medium: #8F6BE8;      /* Violeta-orquídea suave */
+    --color-tech-text: #1E1B3A;        /* Texto principal índigo-carvão (14.5:1 em #FFFFFF) */
+    --color-tech-secondary: #525072;   /* Texto secundário ardósia-lavanda (7.1:1 em #FFFFFF) */
+    --color-tech-highlight: #5B4FE0;   /* Destaque índigo profundo */
+    --color-tech-mint: #7266E8;        /* Botões principais índigo-lavanda */
+    --color-tech-bright: #5B4FE0;      /* Hover índigo profundo */
+    --color-tech-btn-text: #FFFFFF;    /* Texto dos botões */
 
     /* Mapeamento semântico */
     --color-tutu-dark: var(--color-tech-bg);
-    --color-tutu-secondary: var(--color-tech-card);
+    --color-tutu-secondary: #ECEEFB;
     --color-tutu-blue: var(--color-tech-medium);
     --color-tutu-lime: var(--color-tech-mint);
     --color-tutu-light: var(--color-tech-text);
@@ -32,9 +32,11 @@
   }
 
   body {
-    background-color: #071812;
-    color: #FFFFFF;
+    background-color: #F5F6FC;
+    color: #1E1B3A;
     font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
+    font-size: 1rem;
+    line-height: 1.6;
     max-width: 100%;
     overflow-x: hidden;
     min-height: 100vh;
@@ -47,7 +49,23 @@
     font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
     overflow-wrap: break-word;
     letter-spacing: -0.015em;
-    color: #FFFFFF;
+    color: #1E1B3A;
+  }
+
+  /* Escala tipográfica fluida Mobile First (16px–17px leitura, títulos equilibrados) */
+  .heading-fluid-xl {
+    font-size: clamp(1.625rem, 1.35rem + 1.4vw, 2.25rem);
+    line-height: 1.15;
+  }
+
+  .heading-fluid-lg {
+    font-size: clamp(1.25rem, 1.1rem + 0.8vw, 1.625rem);
+    line-height: 1.25;
+  }
+
+  .body-fluid {
+    font-size: clamp(1rem, 0.98rem + 0.15vw, 1.0625rem);
+    line-height: 1.6;
   }
 
   /* Estados de foco perceptíveis e acessíveis */
@@ -56,60 +74,64 @@
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid #C8FFD2;
+    outline: 2px solid #7266E8;
     outline-offset: 2px;
   }
 }
 
 @layer components {
-  /* CARDS: Fundo verde profundo #10271D, bordas finas e discretas #397B55 */
+  /* CARDS: Branco limpo #FFFFFF com borda lavanda suave #E4E6F5 e sombra difusa */
   .tutu-card,
   .tech-card {
-    background-color: #10271D;
-    border: 1px solid rgba(57, 123, 85, 0.4);
-    border-radius: 1rem;
+    background-color: #FFFFFF;
+    border: 1px solid #E4E6F5;
+    border-radius: 1.125rem;
+    box-shadow: 0 4px 18px rgba(114, 102, 232, 0.06);
     transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
     max-width: 100%;
   }
 
   .tutu-card-hover:hover,
   .tech-card-hover:hover {
-    border-color: rgba(200, 255, 210, 0.5);
-    background-color: #163527;
+    border-color: rgba(114, 102, 232, 0.42);
+    background-color: #FAF9FF;
     transform: translateY(-2px);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 10px 26px rgba(114, 102, 232, 0.12);
   }
 
   .tutu-card-solid {
-    background-color: #10271D;
-    border: 1px solid rgba(57, 123, 85, 0.45);
-    border-radius: 1rem;
+    background-color: #FFFFFF;
+    border: 1px solid #E4E6F5;
+    border-radius: 1.125rem;
+    box-shadow: 0 4px 18px rgba(114, 102, 232, 0.06);
   }
 
   .tutu-card-light {
     background-color: #FFFFFF;
-    color: #071812;
-    border-radius: 1rem;
+    color: #1E1B3A;
+    border-radius: 1.125rem;
   }
 
-  /* BOTÃO PRINCIPAL: Verde menta claro #C8FFD2, texto escuro de alto contraste #071812 */
+  /* BOTÃO PRINCIPAL: Índigo-lavanda suave com gradiente sutil, texto branco #FFFFFF */
   .btn-tutu-lime,
   .btn-tech-primary {
-    background-color: #C8FFD2;
-    color: #071812;
+    background: linear-gradient(135deg, #7B6EF0 0%, #6658E2 100%);
+    color: #FFFFFF;
     font-weight: 600;
     font-family: 'DM Sans', sans-serif;
     border-radius: 0.75rem;
     transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-    border: 1px solid rgba(200, 255, 210, 0.7);
+    box-shadow: 0 4px 14px rgba(114, 102, 232, 0.28);
+    border: 1px solid #6D5FE6;
   }
 
   .btn-tutu-lime:hover:not(:disabled),
   .btn-tech-primary:hover:not(:disabled) {
-    background-color: #E8FFF0;
+    background: linear-gradient(135deg, #6B5EE8 0%, #5648D6 100%);
+    border-color: #5648D6;
+    color: #FFFFFF;
     transform: translateY(-1px);
-    box-shadow: 0 4px 16px rgba(200, 255, 210, 0.4);
+    box-shadow: 0 6px 18px rgba(102, 88, 226, 0.34);
   }
 
   .btn-tutu-lime:active:not(:disabled),
@@ -123,24 +145,24 @@
     cursor: not-allowed;
   }
 
-  /* BOTÃO DE MAIOR DESTAQUE: Verde menta ultraclaro #E8FFF0, texto #071812 */
+  /* BOTÃO DE MAIOR DESTAQUE: Orquídea-violeta luminoso */
   .btn-bright,
   .btn-tech-highlight {
-    background-color: #E8FFF0;
-    color: #071812;
+    background: linear-gradient(135deg, #C86CE8 0%, #9862E8 100%);
+    color: #FFFFFF;
     font-weight: 600;
     font-family: 'DM Sans', sans-serif;
     border-radius: 0.75rem;
     transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-    box-shadow: 0 2px 8px rgba(232, 255, 240, 0.3);
-    border: 1px solid #FFFFFF;
+    box-shadow: 0 4px 14px rgba(182, 104, 232, 0.3);
+    border: 1px solid #B664E8;
   }
 
   .btn-bright:hover:not(:disabled),
   .btn-tech-highlight:hover:not(:disabled) {
-    background-color: #FFFFFF;
+    background: linear-gradient(135deg, #BA5CDD 0%, #8650DF 100%);
     transform: translateY(-1px);
-    box-shadow: 0 4px 20px rgba(232, 255, 240, 0.5);
+    box-shadow: 0 6px 18px rgba(182, 104, 232, 0.36);
   }
 
   .btn-bright:active:not(:disabled),
@@ -148,25 +170,25 @@
     transform: scale(0.98);
   }
 
-  /* BOTÃO SECUNDÁRIO: Fundo verde profundo #10271D, texto branco #FFFFFF, borda verde médio #397B55 */
+  /* BOTÃO SECUNDÁRIO: Lavanda suave #ECEBFE, texto índigo #4E42C9 */
   .btn-tutu-primary,
   .btn-tech-secondary {
-    background-color: #10271D;
-    color: #FFFFFF;
+    background-color: #ECEBFE;
+    color: #4E42C9;
     font-weight: 600;
     font-family: 'DM Sans', sans-serif;
-    border: 1px solid #397B55;
+    border: 1px solid #D5D2FA;
     border-radius: 0.75rem;
     transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .btn-tutu-primary:hover:not(:disabled),
   .btn-tech-secondary:hover:not(:disabled) {
-    background-color: #163527;
-    border-color: #C8FFD2;
-    color: #FFFFFF;
+    background-color: #E0DEFD;
+    border-color: #7266E8;
+    color: #3D31B5;
     transform: translateY(-1px);
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 4px 12px rgba(114, 102, 232, 0.14);
   }
 
   .btn-tutu-primary:active:not(:disabled),
@@ -180,12 +202,12 @@
     cursor: not-allowed;
   }
 
-  /* BOTÃO DE CONTORNO: Fundo transparente, borda #397B55, texto branco #FFFFFF */
+  /* BOTÃO DE CONTORNO: Branco limpo, borda lavanda, texto índigo-carvão */
   .btn-tutu-outline,
   .btn-tech-outline {
-    background-color: transparent;
-    color: #FFFFFF;
-    border: 1px solid #397B55;
+    background-color: #FFFFFF;
+    color: #1E1B3A;
+    border: 1px solid #D9DCF0;
     font-weight: 600;
     font-family: 'DM Sans', sans-serif;
     border-radius: 0.75rem;
@@ -194,9 +216,9 @@
 
   .btn-tutu-outline:hover:not(:disabled),
   .btn-tech-outline:hover:not(:disabled) {
-    background-color: #10271D;
-    border-color: #C8FFD2;
-    color: #FFFFFF;
+    background-color: #F5F6FC;
+    border-color: #7266E8;
+    color: #5B4FE0;
     transform: translateY(-1px);
   }
 
@@ -214,29 +236,88 @@
   /* CAMPOS DE FORMULÁRIO */
   .input-tutu,
   .tech-input {
-    background-color: #071812;
-    border: 1px solid rgba(57, 123, 85, 0.5);
-    color: #FFFFFF;
+    background-color: #FFFFFF;
+    border: 1px solid #D9DCF0;
+    color: #1E1B3A;
     border-radius: 0.75rem;
     padding: 0.75rem 1rem;
-    min-height: 2.75rem;
+    min-height: 2.875rem;
+    font-size: 1rem;
+    line-height: 1.45;
     width: 100%;
     max-width: 100%;
     transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }
 
+  @media (min-width: 640px) {
+    .input-tutu,
+    .tech-input {
+      font-size: 0.9375rem;
+    }
+  }
+
   .input-tutu:focus,
   .tech-input:focus {
     outline: none;
-    border-color: #C8FFD2;
-    box-shadow: 0 0 0 2px rgba(200, 255, 210, 0.25);
+    border-color: #7266E8;
+    box-shadow: 0 0 0 3px rgba(114, 102, 232, 0.16);
   }
 
   .input-tutu::placeholder,
   .tech-input::placeholder {
-    color: #D0DED4;
-    opacity: 0.75;
+    color: #6B698A;
+    opacity: 0.95;
   }
+
+  /* ALERTAS SEMÂNTICOS CLAROS (WCAG 2.2 AA+, harmonizados com a paleta lavanda/índigo) */
+  .alert-danger {
+    background-color: #FFF1F2;
+    border: 1px solid #FECDD3;
+    color: #9F1239;
+    border-radius: 1rem;
+  }
+
+  .alert-warning {
+    background-color: #FFFBEB;
+    border: 1px solid #FDE68A;
+    color: #92400E;
+    border-radius: 1rem;
+  }
+
+  .alert-success {
+    background-color: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    color: #166534;
+    border-radius: 1rem;
+  }
+
+  .alert-info {
+    background-color: #ECEBFE;
+    border: 1px solid #D2CEFA;
+    color: #4E42C9;
+    border-radius: 1rem;
+  }
+}
+
+/* Ajuste automático de contraste para alertas e badges sobre superfícies claras */
+.text-amber-100,
+.text-amber-200 {
+  color: #9A5510 !important;
+}
+.text-amber-300 {
+  color: #B46515 !important;
+}
+.text-red-100,
+.text-red-200 {
+  color: #B4233C !important;
+}
+.text-red-300 {
+  color: #C9304B !important;
+}
+.text-emerald-100,
+.text-emerald-200,
+.text-emerald-300 {
+  color: #1D7A52 !important;
 }
 
 /* Áreas de toque confortáveis (~44-48px) em telas touch */
@@ -271,19 +352,19 @@
   }
 }
 
-/* Custom Scrollbar discreta */
+/* Custom Scrollbar discreta e harmonizada */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 ::-webkit-scrollbar-track {
-  background: #071812;
+  background: #ECEEFB;
 }
 ::-webkit-scrollbar-thumb {
-  background: #10271D;
-  border: 1px solid #397B55;
-  border-radius: 4px;
+  background: #C5C8EC;
+  border: 1px solid #ECEEFB;
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #397B55;
+  background: #7266E8;
 }

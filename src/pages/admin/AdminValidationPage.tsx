@@ -5,6 +5,8 @@ import {
   Ban,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Crown,
   Download,
@@ -18,6 +20,7 @@ import {
   Paperclip,
   RefreshCw,
   ShieldCheck,
+  User,
   Users,
   X,
   XCircle,
@@ -120,6 +123,51 @@ export function resolveValidationSubmissionDateKey(item: Pick<MissionCompletion,
   return null;
 }
 
+export interface ParticipantValidationGroup {
+  participantId: string;
+  participantName: string;
+  items: MissionCompletion[];
+  pendingCount: number;
+  approvedCount: number;
+  rejectedCount: number;
+}
+
+/**
+ * Agrupa evidências por participante (usando participantId para evitar duplicação
+ * e nunca misturar participantes diferentes), calculando contadores reais por grupo.
+ */
+export function groupValidationsByParticipant(
+  items: MissionCompletion[]
+): ParticipantValidationGroup[] {
+  const map = new Map<string, ParticipantValidationGroup>();
+
+  for (const item of items) {
+    const key = item.participantId;
+    let group = map.get(key);
+    if (!group) {
+      group = {
+        participantId: item.participantId,
+        participantName: item.participantName,
+        items: [],
+        pendingCount: 0,
+        approvedCount: 0,
+        rejectedCount: 0,
+      };
+      map.set(key, group);
+    }
+
+    group.items.push(item);
+    if (item.status === 'Pendente') group.pendingCount += 1;
+    else if (item.status === 'Aprovada') group.approvedCount += 1;
+    else if (item.status === 'Rejeitada') group.rejectedCount += 1;
+  }
+
+  return Array.from(map.values()).sort((a, b) => {
+    if (b.pendingCount !== a.pendingCount) return b.pendingCount - a.pendingCount;
+    return a.participantName.localeCompare(b.participantName, 'pt-BR');
+  });
+}
+
 function formatIsoBrasilia(iso?: string | null): string {
   if (!iso) return '—';
   const ms = Date.parse(iso);
@@ -159,6 +207,7 @@ export const AdminValidationPage: React.FC = () => {
   const [participantFilter, setParticipantFilter] = useState<string>(queryParticipantId);
   const [trackFilter, setTrackFilter] = useState<string>('all');
   const [missionFilter, setMissionFilter] = useState<string>('all');
+  const [collapsedParticipants, setCollapsedParticipants] = useState<Record<string, boolean>>({});
 
   const [loadingEvidenceId, setLoadingEvidenceId] = useState<string | null>(null);
   const [approvingId, setApprovingId] = useState<string | null>(null);
@@ -404,16 +453,41 @@ export const AdminValidationPage: React.FC = () => {
     return selectedDate === todayDateKey ? `${formatted} (Hoje)` : formatted;
   }, [selectedDate, todayDateKey]);
 
-  const filtered = dateScopedItems.filter((item) => {
-    if (statusFilter !== 'Todos' && item.status !== statusFilter) return false;
-    if (participantFilter !== 'all' && item.participantId !== participantFilter) return false;
-    if (missionFilter !== 'all' && item.missionId !== missionFilter) return false;
-    if (trackFilter !== 'all') {
-      const itemTrack = item.trackId || missionTrackMap.get(item.missionId) || '';
-      if (itemTrack !== trackFilter) return false;
+  const filtered = useMemo(
+    () =>
+      dateScopedItems.filter((item) => {
+        if (statusFilter !== 'Todos' && item.status !== statusFilter) return false;
+        if (participantFilter !== 'all' && item.participantId !== participantFilter) return false;
+        if (missionFilter !== 'all' && item.missionId !== missionFilter) return false;
+        if (trackFilter !== 'all') {
+          const itemTrack = item.trackId || missionTrackMap.get(item.missionId) || '';
+          if (itemTrack !== trackFilter) return false;
+        }
+        return true;
+      }),
+    [dateScopedItems, statusFilter, participantFilter, missionFilter, trackFilter, missionTrackMap]
+  );
+
+  const groupedByParticipant = useMemo(
+    () => groupValidationsByParticipant(filtered),
+    [filtered]
+  );
+
+  const toggleParticipantGroup = (participantId: string) => {
+    setCollapsedParticipants((prev) => ({
+      ...prev,
+      [participantId]: !prev[participantId],
+    }));
+  };
+
+  const expandAllGroups = () => setCollapsedParticipants({});
+  const collapseAllGroups = () => {
+    const next: Record<string, boolean> = {};
+    for (const group of groupedByParticipant) {
+      next[group.participantId] = true;
     }
-    return true;
-  });
+    setCollapsedParticipants(next);
+  };
 
   const topThreeRanking = publicRanking.slice(0, 3);
 
@@ -421,14 +495,14 @@ export const AdminValidationPage: React.FC = () => {
     <div className="space-y-6 sm:space-y-8">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div className="space-y-1.5">
-          <span className="text-xs font-bold uppercase tracking-widest text-tutu-lime">
-            Conferência Final e Auditoria • Seção 6.5
+        <div className="space-y-2">
+          <span className="text-xs font-bold uppercase tracking-widest text-tutu-highlight">
+            Conferência Final e Auditoria
           </span>
-          <h1 className="font-display font-bold text-2xl sm:text-3xl lg:text-4xl text-tutu-light">
+          <h1 className="font-display font-bold text-2xl sm:text-3xl lg:text-4xl text-tutu-light leading-tight">
             Conferência de Evidências
           </h1>
-          <p className="text-xs sm:text-sm text-tutu-light/80 leading-relaxed max-w-3xl">
+          <p className="body-fluid text-tutu-muted max-w-3xl">
             Os pontos são contabilizados no envio válido da evidência. Utilize este painel para conferir evidências (especialmente do 1º colocado provisório), homologar envios sem duplicar pontos, estornar missões irregulares ou desclassificar contas em casos graves.
           </p>
         </div>
@@ -437,18 +511,18 @@ export const AdminValidationPage: React.FC = () => {
           type="button"
           onClick={() => void refreshRanking()}
           disabled={isRefreshingRanking}
-          className="min-h-[40px] px-3.5 py-2 rounded-xl bg-tutu-secondary/30 hover:bg-tutu-secondary/50 border border-tutu-secondary/60 text-xs text-tutu-light font-medium inline-flex items-center gap-2 shrink-0 self-start sm:self-auto disabled:opacity-50"
+          className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white hover:bg-[#F5F3FF] border border-[#D2CEFA] text-sm text-tutu-light font-semibold inline-flex items-center gap-2 shrink-0 self-start sm:self-auto disabled:opacity-50"
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-tutu-lime ${isRefreshingRanking ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-4 h-4 text-tutu-highlight ${isRefreshingRanking ? 'animate-spin' : ''}`} />
           <span>{isRefreshingRanking ? 'Atualizando...' : 'Atualizar'}</span>
         </button>
       </div>
 
       {/* Atalhos rápidos para conferir 1º, 2º e 3º colocados provisórios */}
       {topThreeRanking.length > 0 && (
-        <div className="tutu-card p-4 sm:p-5 border border-tutu-lime/40 space-y-3">
+        <div className="tutu-card p-4 sm:p-5 border border-[#D2CEFA] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-tutu-lime flex items-center gap-1.5">
+            <span className="text-xs font-bold uppercase tracking-wider text-tutu-highlight flex items-center gap-1.5">
               <Crown className="w-4 h-4 shrink-0" />
               <span>Acesso Rápido — Conferência do Pódio Provisório</span>
             </span>
@@ -456,7 +530,7 @@ export const AdminValidationPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => handleSelectParticipantFilter('all')}
-                className="text-[11px] text-tutu-lime hover:underline font-semibold"
+                className="min-h-[36px] px-2.5 py-1 rounded-lg text-xs text-tutu-highlight hover:underline font-semibold"
               >
                 Limpar filtro de participante
               </button>
@@ -470,15 +544,15 @@ export const AdminValidationPage: React.FC = () => {
                   key={entry.participantId}
                   type="button"
                   onClick={() => handleSelectParticipantFilter(entry.participantId)}
-                  className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition-colors ${
+                  className={`min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold inline-flex items-center gap-2 transition-colors max-w-full ${
                     isSelected
-                      ? 'bg-tutu-lime text-tutu-dark'
-                      : 'bg-tutu-dark/80 text-tutu-light border border-tutu-secondary/50 hover:border-tutu-lime/50'
+                      ? 'bg-tutu-lime text-white shadow-sm'
+                      : 'bg-[#FAF9FF] text-tutu-light border border-[#D2CEFA] hover:border-tutu-highlight'
                   }`}
                 >
-                  <span>#{entry.position}º</span>
+                  <span className="shrink-0">#{entry.position}º</span>
                   <span className="truncate max-w-[160px]">{entry.displayName}</span>
-                  <span className={isSelected ? 'text-tutu-dark/80 font-mono' : 'text-tutu-lime font-mono'}>
+                  <span className={isSelected ? 'text-white/90 font-mono shrink-0' : 'text-tutu-highlight font-mono shrink-0'}>
                     ({formatPoints(entry.points)})
                   </span>
                 </button>
@@ -489,19 +563,19 @@ export const AdminValidationPage: React.FC = () => {
       )}
 
       {/* Filtro por Data de Submissão (Horário de Brasília) e Contadores do Dia */}
-      <div className="tutu-card p-4 sm:p-5 space-y-4 border border-tutu-lime/35">
+      <div className="tutu-card p-4 sm:p-5 space-y-4 border border-[#D2CEFA]">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-tutu-lime flex items-center gap-1.5">
+              <span className="text-xs font-bold uppercase tracking-wider text-tutu-highlight flex items-center gap-1.5">
                 <Calendar className="w-4 h-4 shrink-0" />
                 <span>Data das Submissões (Horário de Brasília)</span>
               </span>
-              <span className="px-2.5 py-0.5 rounded-full bg-tutu-lime/15 border border-tutu-lime/40 text-xs font-bold text-tutu-lime">
+              <span className="px-2.5 py-0.5 rounded-full bg-[#EDE9FF] border border-[#C7C2FA] text-xs font-bold text-tutu-highlight">
                 {selectedDateDisplayLabel}
               </span>
             </div>
-            <p className="text-[11px] text-tutu-light/65">
+            <p className="text-sm text-tutu-muted">
               Filtra exclusivamente pela data em que o participante enviou a evidência (não pela data da conferência).
             </p>
           </div>
@@ -515,10 +589,10 @@ export const AdminValidationPage: React.FC = () => {
                   key={day.dateKey}
                   type="button"
                   onClick={() => setSelectedDate(day.dateKey)}
-                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                  className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition-colors ${
                     isSelected
-                      ? 'bg-tutu-lime text-tutu-dark'
-                      : 'bg-tutu-secondary/25 text-tutu-light/85 hover:text-tutu-light border border-tutu-secondary/40'
+                      ? 'bg-tutu-lime text-white shadow-sm'
+                      : 'bg-[#FAF9FF] text-tutu-light hover:border-tutu-highlight border border-[#D2CEFA]'
                   }`}
                 >
                   {day.label}
@@ -535,16 +609,16 @@ export const AdminValidationPage: React.FC = () => {
                 const val = e.target.value;
                 setSelectedDate(val || todayDateKey);
               }}
-              className="input-tutu text-xs min-h-[36px] py-1.5 px-3 w-auto"
+              className="input-tutu text-sm min-h-[44px] py-2 px-3 w-full sm:w-auto"
             />
 
             <button
               type="button"
               onClick={() => setSelectedDate('all')}
-              className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+              className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
                 selectedDate === 'all'
-                  ? 'bg-tutu-lime text-tutu-dark'
-                  : 'bg-tutu-dark/70 text-tutu-light/75 hover:text-tutu-light border border-tutu-secondary/40'
+                  ? 'bg-tutu-lime text-white shadow-sm'
+                  : 'bg-[#FAF9FF] text-tutu-light hover:border-tutu-highlight border border-[#D2CEFA]'
               }`}
             >
               Todas as datas
@@ -553,17 +627,17 @@ export const AdminValidationPage: React.FC = () => {
         </div>
 
         {extraRecordedDates.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-tutu-light/65">
-            <span>Outras datas com registros:</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-tutu-muted">
+            <span className="font-medium">Outras datas com registros:</span>
             {extraRecordedDates.map((dKey) => (
               <button
                 key={dKey}
                 type="button"
                 onClick={() => setSelectedDate(dKey)}
-                className={`px-2 py-0.5 rounded-lg font-mono transition-colors ${
+                className={`min-h-[36px] px-2.5 py-1 rounded-lg font-mono transition-colors ${
                   selectedDate === dKey
-                    ? 'bg-tutu-lime/25 text-tutu-lime border border-tutu-lime/50 font-bold'
-                    : 'bg-tutu-dark/60 text-tutu-light/75 hover:text-tutu-light border border-tutu-secondary/40'
+                    ? 'bg-[#EDE9FF] text-tutu-highlight border border-[#C7C2FA] font-bold'
+                    : 'bg-[#FAF9FF] text-tutu-light hover:border-tutu-highlight border border-[#E4E6F5]'
                 }`}
               >
                 {formatDateKeyPtBr(dKey)}
@@ -577,62 +651,62 @@ export const AdminValidationPage: React.FC = () => {
           <button
             type="button"
             onClick={() => setStatusFilter('Todos')}
-            className={`p-3 rounded-xl border text-left transition-colors ${
+            className={`min-h-[72px] p-3.5 rounded-xl border text-left transition-colors ${
               statusFilter === 'Todos'
-                ? 'bg-tutu-lime/15 border-tutu-lime/60'
-                : 'bg-tutu-dark/60 border-tutu-secondary/40 hover:border-tutu-lime/40'
+                ? 'bg-[#F5F3FF] border-tutu-lime shadow-sm'
+                : 'bg-[#FAF9FF] border-[#E4E6F5] hover:border-[#C7C2FA]'
             }`}
           >
-            <div className="text-[11px] text-tutu-light/70">Total na data</div>
-            <div className="font-display font-bold text-xl text-tutu-light">{dateCounters.total}</div>
+            <div className="text-xs font-semibold text-tutu-muted">Total na data</div>
+            <div className="font-display font-bold text-2xl text-tutu-light">{dateCounters.total}</div>
           </button>
 
           <button
             type="button"
             onClick={() => setStatusFilter('Pendente')}
-            className={`p-3 rounded-xl border text-left transition-colors ${
+            className={`min-h-[72px] p-3.5 rounded-xl border text-left transition-colors ${
               statusFilter === 'Pendente'
-                ? 'bg-amber-500/20 border-amber-400/60'
-                : 'bg-tutu-dark/60 border-tutu-secondary/40 hover:border-amber-400/40'
+                ? 'bg-[#FFFBEB] border-[#F59E0B] shadow-sm'
+                : 'bg-[#FAF9FF] border-[#E4E6F5] hover:border-[#FCD34D]'
             }`}
           >
-            <div className="text-[11px] text-amber-200/80">Pendentes</div>
-            <div className="font-display font-bold text-xl text-amber-300">{dateCounters.pending}</div>
+            <div className="text-xs font-semibold text-[#92400E]">Pendentes</div>
+            <div className="font-display font-bold text-2xl text-[#B45309]">{dateCounters.pending}</div>
           </button>
 
           <button
             type="button"
             onClick={() => setStatusFilter('Aprovada')}
-            className={`p-3 rounded-xl border text-left transition-colors ${
+            className={`min-h-[72px] p-3.5 rounded-xl border text-left transition-colors ${
               statusFilter === 'Aprovada'
-                ? 'bg-tutu-lime/20 border-tutu-lime/60'
-                : 'bg-tutu-dark/60 border-tutu-secondary/40 hover:border-tutu-lime/40'
+                ? 'bg-[#ECFDF5] border-[#10B981] shadow-sm'
+                : 'bg-[#FAF9FF] border-[#E4E6F5] hover:border-[#6EE7B7]'
             }`}
           >
-            <div className="text-[11px] text-tutu-lime/80">Aprovadas</div>
-            <div className="font-display font-bold text-xl text-tutu-lime">{dateCounters.approved}</div>
+            <div className="text-xs font-semibold text-[#065F46]">Aprovadas</div>
+            <div className="font-display font-bold text-2xl text-[#047857]">{dateCounters.approved}</div>
           </button>
 
           <button
             type="button"
             onClick={() => setStatusFilter('Rejeitada')}
-            className={`p-3 rounded-xl border text-left transition-colors ${
+            className={`min-h-[72px] p-3.5 rounded-xl border text-left transition-colors ${
               statusFilter === 'Rejeitada'
-                ? 'bg-red-500/20 border-red-400/60'
-                : 'bg-tutu-dark/60 border-tutu-secondary/40 hover:border-red-400/40'
+                ? 'bg-[#FEF2F2] border-[#EF4444] shadow-sm'
+                : 'bg-[#FAF9FF] border-[#E4E6F5] hover:border-[#FCA5A5]'
             }`}
           >
-            <div className="text-[11px] text-red-200/80">Rejeitadas</div>
-            <div className="font-display font-bold text-xl text-red-300">{dateCounters.rejected}</div>
+            <div className="text-xs font-semibold text-[#991B1B]">Rejeitadas</div>
+            <div className="font-display font-bold text-2xl text-[#B91C1C]">{dateCounters.rejected}</div>
           </button>
         </div>
       </div>
 
       {/* Barra de Filtros */}
-      <div className="tutu-card p-4 sm:p-5 space-y-4 border border-tutu-secondary/40">
+      <div className="tutu-card p-4 sm:p-5 space-y-4 border border-[#E4E6F5]">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <span className="text-xs font-bold uppercase tracking-wider text-tutu-light/80 flex items-center gap-1.5">
-            <Filter className="w-3.5 h-3.5 text-tutu-lime" />
+          <span className="text-xs font-bold uppercase tracking-wider text-tutu-light flex items-center gap-1.5">
+            <Filter className="w-4 h-4 text-tutu-highlight" />
             <span>
               Filtros de Auditoria — {selectedDateDisplayLabel} ({filtered.length} registro(s))
             </span>
@@ -653,10 +727,10 @@ export const AdminValidationPage: React.FC = () => {
                   key={st}
                   type="button"
                   onClick={() => setStatusFilter(st)}
-                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                  className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition-colors ${
                     statusFilter === st
-                      ? 'bg-tutu-lime text-tutu-dark'
-                      : 'bg-tutu-secondary/25 text-tutu-light/80 hover:text-tutu-light'
+                      ? 'bg-tutu-lime text-white shadow-sm'
+                      : 'bg-[#FAF9FF] text-tutu-light border border-[#E4E6F5] hover:border-[#C7C2FA]'
                   }`}
                 >
                   {st === 'Pendente' ? 'Pendente de Conferência' : st} ({countForStatus})
@@ -666,13 +740,13 @@ export const AdminValidationPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
           <div>
-            <label className="block text-[11px] text-tutu-light/70 mb-1">Participante</label>
+            <label className="block text-sm font-semibold text-tutu-light mb-1.5">Participante</label>
             <select
               value={participantFilter}
               onChange={(e) => handleSelectParticipantFilter(e.target.value)}
-              className="input-tutu text-xs"
+              className="input-tutu text-sm min-h-[44px]"
             >
               <option value="all">Todos os participantes</option>
               {participantOptions.map((p) => (
@@ -684,11 +758,11 @@ export const AdminValidationPage: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-[11px] text-tutu-light/70 mb-1">Trilha</label>
+            <label className="block text-sm font-semibold text-tutu-light mb-1.5">Trilha</label>
             <select
               value={trackFilter}
               onChange={(e) => setTrackFilter(e.target.value)}
-              className="input-tutu text-xs"
+              className="input-tutu text-sm min-h-[44px]"
             >
               {TRACK_OPTIONS.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -699,11 +773,11 @@ export const AdminValidationPage: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-[11px] text-tutu-light/70 mb-1">Missão</label>
+            <label className="block text-sm font-semibold text-tutu-light mb-1.5">Missão</label>
             <select
               value={missionFilter}
               onChange={(e) => setMissionFilter(e.target.value)}
-              className="input-tutu text-xs"
+              className="input-tutu text-sm min-h-[44px]"
             >
               <option value="all">Todas as missões</option>
               {missionOptions.map((m) => (
@@ -716,336 +790,420 @@ export const AdminValidationPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Lista de Evidências */}
-      {filtered.length === 0 ? (
-        <div className="tutu-card p-8 text-center space-y-2">
-          <FileCheck className="w-8 h-8 text-tutu-lime mx-auto" />
+      {/* Lista de Evidências Agrupadas por Participante */}
+      {groupedByParticipant.length === 0 ? (
+        <div className="tutu-card p-8 text-center space-y-2 border border-[#E4E6F5]">
+          <FileCheck className="w-9 h-9 text-tutu-highlight mx-auto" />
           <h2 className="font-display font-bold text-lg text-tutu-light">
             Nenhuma evidência encontrada para os filtros selecionados
           </h2>
-          <p className="text-xs text-tutu-light/70">
+          <p className="body-fluid text-tutu-muted">
             Ajuste os filtros acima ou aguarde novas submissões dos participantes.
           </p>
         </div>
       ) : (
         <div className="space-y-4">
-          {filtered.map((item) => {
-            const pObj = participantMap.get(item.participantId);
+          <div className="flex flex-wrap items-center justify-between gap-2.5 text-sm text-tutu-muted px-1">
+            <span>
+              Exibindo <strong className="text-tutu-light">{groupedByParticipant.length}</strong> participante(s) •{' '}
+              <strong className="text-tutu-light">{filtered.length}</strong> missão(ões)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={expandAllGroups}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#F2F0FF] hover:bg-[#E5E0FF] border border-[#D2CEFA] text-xs font-semibold text-tutu-highlight transition-colors"
+              >
+                Expandir todos
+              </button>
+              <button
+                type="button"
+                onClick={collapseAllGroups}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#F2F0FF] hover:bg-[#E5E0FF] border border-[#D2CEFA] text-xs font-semibold text-tutu-highlight transition-colors"
+              >
+                Recolher todos
+              </button>
+            </div>
+          </div>
+
+          {groupedByParticipant.map((group) => {
+            const pObj = participantMap.get(group.participantId);
             const isParticipantDisqualified = pObj?.status === 'Desclassificado';
-            const canRejectAndReverse = item.status !== 'Rejeitada' && !item.reversedAt;
+            const isCollapsed = Boolean(collapsedParticipants[group.participantId]);
 
             return (
               <div
-                key={item.id}
-                className="tutu-card p-5 sm:p-6 flex flex-col lg:flex-row lg:items-start justify-between gap-5 sm:gap-6"
+                key={group.participantId}
+                className="tutu-card border border-[#D2CEFA] overflow-hidden"
               >
-                <div className="space-y-2.5 max-w-3xl min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span
-                      className={`px-2.5 py-1 rounded-full font-bold ${
-                        item.status === 'Aprovada'
-                          ? 'bg-tutu-lime text-tutu-dark'
-                          : item.status === 'Rejeitada'
-                          ? 'bg-red-500/20 text-red-200 border border-red-400/40'
-                          : 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
-                      }`}
-                    >
-                      {item.status === 'Pendente'
-                        ? 'Pendente de Conferência'
-                        : item.status === 'Aprovada'
-                        ? 'Conferida e Aprovada'
-                        : 'Rejeitada e Estornada'}
-                    </span>
-
-                    {isParticipantDisqualified && (
-                      <span className="px-2.5 py-1 rounded-full bg-red-600/30 text-red-200 border border-red-400/50 text-[11px] font-bold">
-                        Participante Desclassificado
-                      </span>
-                    )}
-
-                    <span className="font-mono text-tutu-lime font-semibold">
-                      Protocolo: {item.evidenceCode}
-                    </span>
-                    <span className="text-tutu-light/70 flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5 shrink-0" />
-                      {item.submittedAt}
-                    </span>
-                  </div>
-
-                  <h3 className="font-display font-bold text-lg sm:text-xl text-tutu-light break-words">
-                    {item.participantName} —{' '}
-                    <span className="text-tutu-lime">{item.missionTitle}</span>
-                  </h3>
-
-                  <p className="text-xs text-tutu-light/75 flex flex-wrap items-center gap-2">
-                    <span>
-                      Startup / Trilha: <strong>{item.startupName}</strong>
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        item.participantImageConsent
-                          ? 'bg-tutu-lime/20 text-tutu-lime border border-tutu-lime/40'
-                          : 'bg-tutu-dark/80 text-tutu-light/60 border border-tutu-secondary/40'
-                      }`}
-                    >
-                      <ShieldCheck className="w-3 h-3 shrink-0" />
-                      {item.participantImageConsent
-                        ? `LGPD: Divulgação autorizada${
-                            item.participantImageConsentVersion
-                              ? ` (${item.participantImageConsentVersion})`
-                              : ''
-                          }`
-                        : 'LGPD: Sem autorização para divulgação pública'}
-                    </span>
-                    {(item.sharedEvidenceCount || 0) > 1 && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/20 text-amber-200 border border-amber-400/40">
-                        <Users className="w-3 h-3 shrink-0" />
-                        Foto coletiva enviada por {item.sharedEvidenceCount} participantes
-                      </span>
-                    )}
-                  </p>
-
-                  {/* Metadados de auditoria / conferência */}
-                  {(item.reviewedBy || item.reviewedAt || item.reversedAt) && (
-                    <div className="p-2.5 rounded-xl bg-tutu-dark/60 border border-tutu-secondary/40 text-[11px] text-tutu-light/75 flex flex-wrap gap-x-4 gap-y-1">
-                      {item.reviewedBy && (
-                        <span>
-                          Conferido por: <strong className="text-tutu-light">{item.reviewedBy}</strong>
-                        </span>
-                      )}
-                      {item.reviewedAt && (
-                        <span>
-                          Data/hora da conferência: <strong>{formatIsoBrasilia(item.reviewedAt)}</strong>
-                        </span>
-                      )}
-                      {typeof item.reversedPoints === 'number' && item.reversedPoints > 0 && (
-                        <span className="text-red-300 font-bold">
-                          Estorno efetivo: -{formatPoints(item.reversedPoints)}
-                        </span>
-                      )}
+                {/* Cabeçalho do Grupo do Participante (Expandir / Recolher) */}
+                <button
+                  type="button"
+                  onClick={() => toggleParticipantGroup(group.participantId)}
+                  aria-expanded={!isCollapsed}
+                  className="w-full p-4 sm:p-5 bg-[#FAF9FF] hover:bg-[#F3F0FF] transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left"
+                >
+                  <div className="flex items-start sm:items-center gap-3 min-w-0">
+                    <div className="w-11 h-11 rounded-xl bg-[#EDE9FF] border border-[#C7C2FA] flex items-center justify-center text-tutu-highlight shrink-0">
+                      <User className="w-5 h-5" />
                     </div>
-                  )}
-
-                  {item.status === 'Rejeitada' && item.rejectionReason && (
-                    <div className="p-3 rounded-xl bg-red-500/10 border border-red-400/40 text-xs text-red-200">
-                      <span className="font-bold block">Justificativa administrativa da rejeição:</span>
-                      <span>{item.rejectionReason}</span>
-                    </div>
-                  )}
-
-                  <div className="p-3.5 rounded-xl bg-tutu-dark/75 border border-tutu-secondary/40 text-xs text-tutu-light/90 flex items-start gap-2.5">
-                    <FileCheck className="w-4 h-4 text-tutu-lime shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <span className="font-bold text-tutu-lime block">Evidência Registrada:</span>
-                      <span className="break-words">{item.evidenceDescription}</span>
-                    </div>
-                  </div>
-
-                  {item.evidenceFiles && item.evidenceFiles.length > 1 ? (
-                    <div className="p-3.5 rounded-xl bg-tutu-blue/15 border border-tutu-blue/40 space-y-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-bold text-tutu-lime flex items-center gap-1.5">
-                          <ImageIcon className="w-4 h-4 shrink-0" />
-                          <span>
-                            Conjunto de Evidências ({item.evidenceFiles.length} imagens na mesma conclusão)
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="font-display font-bold text-base sm:text-lg text-tutu-light break-words">
+                          {group.participantName}
+                        </h2>
+                        {isParticipantDisqualified && (
+                          <span className="px-2.5 py-0.5 rounded-full bg-[#FEF2F2] text-[#B91C1C] border border-[#FCA5A5] text-xs font-bold">
+                            Desclassificado
                           </span>
-                        </span>
+                        )}
                       </div>
-                      <div className="space-y-2">
-                        {item.evidenceFiles.map((ef) => {
-                          const fileKey = `${item.id}:${ef.id}`;
-                          return (
-                            <div
-                              key={ef.id}
-                              className="p-2.5 rounded-lg bg-tutu-dark/70 border border-tutu-secondary/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span className="px-2 py-0.5 rounded bg-tutu-lime/15 border border-tutu-lime/40 text-tutu-lime text-[10px] font-bold shrink-0">
-                                  Foto {ef.fileOrder}
+                      <p className="text-sm text-tutu-muted">
+                        {group.items.length} missão(ões) neste filtro
+                        {group.approvedCount > 0 ? ` • ${group.approvedCount} aprovada(s)` : ''}
+                        {group.rejectedCount > 0 ? ` • ${group.rejectedCount} rejeitada(s)` : ''}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
+                    {group.pendingCount > 0 ? (
+                      <span className="px-3 py-1 rounded-full bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E] text-xs font-bold">
+                        {group.pendingCount} pendente(s) de avaliação
+                      </span>
+                    ) : (
+                      <span className="px-3 py-1 rounded-full bg-[#ECFDF5] border border-[#6EE7B7] text-[#065F46] text-xs font-bold">
+                        Sem pendências
+                      </span>
+                    )}
+                    <span className="w-9 h-9 rounded-xl bg-white border border-[#D2CEFA] flex items-center justify-center text-tutu-highlight shrink-0">
+                      {isCollapsed ? (
+                        <ChevronDown className="w-5 h-5" />
+                      ) : (
+                        <ChevronUp className="w-5 h-5" />
+                      )}
+                    </span>
+                  </div>
+                </button>
+
+                {/* Missões individuais do participante */}
+                {!isCollapsed && (
+                  <div className="divide-y divide-[#E4E6F5] border-t border-[#E4E6F5]">
+                    {group.items.map((item) => {
+                      const canRejectAndReverse = item.status !== 'Rejeitada' && !item.reversedAt;
+
+                      return (
+                        <div
+                          key={item.id}
+                          className="p-4 sm:p-6 flex flex-col lg:flex-row lg:items-start justify-between gap-5 sm:gap-6 bg-white"
+                        >
+                          <div className="space-y-3 max-w-3xl min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span
+                                className={`px-3 py-1 rounded-full font-bold ${
+                                  item.status === 'Aprovada'
+                                    ? 'bg-[#ECFDF5] text-[#065F46] border border-[#6EE7B7]'
+                                    : item.status === 'Rejeitada'
+                                    ? 'bg-[#FEF2F2] text-[#B91C1C] border border-[#FCA5A5]'
+                                    : 'bg-[#FFFBEB] text-[#92400E] border border-[#FCD34D]'
+                                }`}
+                              >
+                                {item.status === 'Pendente'
+                                  ? 'Aguardando avaliação'
+                                  : item.status === 'Aprovada'
+                                  ? 'Conferida e Aprovada'
+                                  : 'Rejeitada e Estornada'}
+                              </span>
+
+                              <span className="font-mono text-tutu-highlight font-semibold break-all">
+                                Protocolo: {item.evidenceCode}
+                              </span>
+                              <span className="text-tutu-muted flex items-center gap-1 font-medium">
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                {item.submittedAt}
+                              </span>
+                            </div>
+
+                            <h3 className="font-display font-bold text-base sm:text-lg text-tutu-light break-words leading-snug">
+                              Missão: <span className="text-tutu-highlight">{item.missionTitle}</span>
+                            </h3>
+
+                            <div className="text-sm text-tutu-muted flex flex-wrap items-center gap-2">
+                              <span>
+                                Startup / Trilha: <strong className="text-tutu-light">{item.startupName}</strong>
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                                  item.participantImageConsent
+                                    ? 'bg-[#ECFDF5] text-[#065F46] border border-[#6EE7B7]'
+                                    : 'bg-[#F5F3FF] text-tutu-muted border border-[#E4E6F5]'
+                                }`}
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                                {item.participantImageConsent
+                                  ? `LGPD: Divulgação autorizada${
+                                      item.participantImageConsentVersion
+                                        ? ` (${item.participantImageConsentVersion})`
+                                        : ''
+                                    }`
+                                  : 'LGPD: Sem autorização para divulgação pública'}
+                              </span>
+                              {(item.sharedEvidenceCount || 0) > 1 && (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#FFFBEB] text-[#92400E] border border-[#FCD34D]">
+                                  <Users className="w-3.5 h-3.5 shrink-0" />
+                                  Foto coletiva enviada por {item.sharedEvidenceCount} participantes
                                 </span>
-                                <div className="min-w-0">
-                                  <div className="font-semibold text-tutu-light truncate">
-                                    {ef.fileName}
-                                  </div>
-                                  <div className="text-[11px] text-tutu-light/65">
-                                    {ef.mimeType} • {formatEvidenceSize(ef.sizeBytes)}
-                                  </div>
-                                </div>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                {ef.mimeType.startsWith('image/') && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenEvidence(item, 'view', ef)}
-                                    disabled={loadingEvidenceId === fileKey}
-                                    className="min-h-[34px] px-2.5 py-1 rounded-lg bg-tutu-lime/15 border border-tutu-lime/40 text-tutu-lime hover:bg-tutu-lime/25 text-[11px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                                  >
-                                    {loadingEvidenceId === fileKey ? (
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                    ) : (
-                                      <Eye className="w-3.5 h-3.5" />
-                                    )}
-                                    <span>Visualizar</span>
-                                  </button>
+                              )}
+                            </div>
+
+                            {/* Metadados de auditoria / conferência */}
+                            {(item.reviewedBy || item.reviewedAt || item.reversedAt) && (
+                              <div className="p-3 rounded-xl bg-[#FAF9FF] border border-[#E4E6F5] text-xs text-tutu-muted flex flex-wrap gap-x-4 gap-y-1.5">
+                                {item.reviewedBy && (
+                                  <span>
+                                    Conferido por: <strong className="text-tutu-light">{item.reviewedBy}</strong>
+                                  </span>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpenEvidence(item, 'download', ef)}
-                                  disabled={loadingEvidenceId === fileKey}
-                                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-tutu-dark/80 border border-tutu-secondary/50 text-tutu-light hover:border-tutu-lime text-[11px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                                >
-                                  {loadingEvidenceId === fileKey ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <Download className="w-3.5 h-3.5 text-tutu-lime" />
-                                  )}
-                                  <span>Baixar</span>
-                                </button>
+                                {item.reviewedAt && (
+                                  <span>
+                                    Data/hora da conferência: <strong className="text-tutu-light">{formatIsoBrasilia(item.reviewedAt)}</strong>
+                                  </span>
+                                )}
+                                {typeof item.reversedPoints === 'number' && item.reversedPoints > 0 && (
+                                  <span className="text-[#B91C1C] font-bold">
+                                    Estorno efetivo: -{formatPoints(item.reversedPoints)}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            {item.status === 'Rejeitada' && item.rejectionReason && (
+                              <div className="alert-danger text-sm">
+                                <span className="font-bold block mb-0.5">Justificativa administrativa da rejeição:</span>
+                                <span className="break-words">{item.rejectionReason}</span>
+                              </div>
+                            )}
+
+                            <div className="p-4 rounded-xl bg-[#FAF9FF] border border-[#E4E6F5] text-sm sm:text-base text-tutu-light flex items-start gap-2.5 leading-relaxed">
+                              <FileCheck className="w-5 h-5 text-tutu-highlight shrink-0 mt-0.5" />
+                              <div className="min-w-0">
+                                <span className="font-bold text-tutu-highlight text-xs uppercase tracking-wider block mb-0.5">
+                                  Evidência Registrada
+                                </span>
+                                <span className="break-words whitespace-pre-wrap">{item.evidenceDescription}</span>
                               </div>
                             </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ) : item.hasFile && (
-                    <div className="p-3.5 rounded-xl bg-tutu-blue/15 border border-tutu-blue/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        {item.evidenceMimeType?.startsWith('image/') ? (
-                          <ImageIcon className="w-4 h-4 text-tutu-lime shrink-0" />
-                        ) : item.evidenceMimeType?.startsWith('video/') ? (
-                          <Film className="w-4 h-4 text-tutu-lime shrink-0" />
-                        ) : item.evidenceMimeType === 'application/pdf' ? (
-                          <FileText className="w-4 h-4 text-tutu-lime shrink-0" />
-                        ) : (
-                          <Paperclip className="w-4 h-4 text-tutu-lime shrink-0" />
-                        )}
-                        <div className="min-w-0">
-                          <div className="font-semibold text-tutu-light truncate">
-                            {item.evidenceFileName || 'Arquivo anexado'}
+
+                            {item.evidenceFiles && item.evidenceFiles.length > 1 ? (
+                              <div className="p-4 rounded-xl bg-[#F5F3FF] border border-[#D2CEFA] space-y-3">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-sm font-bold text-tutu-highlight flex items-center gap-1.5">
+                                    <ImageIcon className="w-4 h-4 shrink-0" />
+                                    <span>
+                                      Conjunto de Evidências ({item.evidenceFiles.length} imagens na mesma conclusão)
+                                    </span>
+                                  </span>
+                                </div>
+                                <div className="space-y-2.5">
+                                  {item.evidenceFiles.map((ef) => {
+                                    const fileKey = `${item.id}:${ef.id}`;
+                                    return (
+                                      <div
+                                        key={ef.id}
+                                        className="p-3 rounded-xl bg-white border border-[#E4E6F5] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                                      >
+                                        <div className="flex items-center gap-2.5 min-w-0">
+                                          <span className="px-2.5 py-1 rounded-lg bg-[#EDE9FF] border border-[#C7C2FA] text-tutu-highlight text-xs font-bold shrink-0">
+                                            Foto {ef.fileOrder}
+                                          </span>
+                                          <div className="min-w-0">
+                                            <div className="text-sm font-semibold text-tutu-light break-all">
+                                              {ef.fileName}
+                                            </div>
+                                            <div className="text-xs text-tutu-muted">
+                                              {ef.mimeType} • {formatEvidenceSize(ef.sizeBytes)}
+                                            </div>
+                                          </div>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                          {ef.mimeType.startsWith('image/') && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleOpenEvidence(item, 'view', ef)}
+                                              disabled={loadingEvidenceId === fileKey}
+                                              className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2 rounded-xl bg-[#EDE9FF] border border-[#C7C2FA] text-tutu-highlight hover:bg-[#E2DCFF] text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                                            >
+                                              {loadingEvidenceId === fileKey ? (
+                                                <Loader2 className="w-4 h-4 animate-spin" />
+                                              ) : (
+                                                <Eye className="w-4 h-4" />
+                                              )}
+                                              <span>Visualizar</span>
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() => handleOpenEvidence(item, 'download', ef)}
+                                            disabled={loadingEvidenceId === fileKey}
+                                            className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2 rounded-xl bg-[#FAF9FF] border border-[#D2CEFA] text-tutu-light hover:border-tutu-highlight text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                                          >
+                                            {loadingEvidenceId === fileKey ? (
+                                              <Loader2 className="w-4 h-4 animate-spin" />
+                                            ) : (
+                                              <Download className="w-4 h-4 text-tutu-highlight" />
+                                            )}
+                                            <span>Baixar</span>
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ) : item.hasFile && (
+                              <div className="p-4 rounded-xl bg-[#F5F3FF] border border-[#D2CEFA] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  {item.evidenceMimeType?.startsWith('image/') ? (
+                                    <ImageIcon className="w-5 h-5 text-tutu-highlight shrink-0" />
+                                  ) : item.evidenceMimeType?.startsWith('video/') ? (
+                                    <Film className="w-5 h-5 text-tutu-highlight shrink-0" />
+                                  ) : item.evidenceMimeType === 'application/pdf' ? (
+                                    <FileText className="w-5 h-5 text-tutu-highlight shrink-0" />
+                                  ) : (
+                                    <Paperclip className="w-5 h-5 text-tutu-highlight shrink-0" />
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="text-sm font-semibold text-tutu-light break-all">
+                                      {item.evidenceFileName || 'Arquivo anexado'}
+                                    </div>
+                                    <div className="text-xs text-tutu-muted">
+                                      {item.evidenceMimeType || 'application/octet-stream'} •{' '}
+                                      {formatEvidenceSize(item.evidenceSizeBytes)}
+                                      {item.evidenceDurationSeconds
+                                        ? ` • Duração: ${item.evidenceDurationSeconds}s`
+                                        : ''}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  {(item.evidenceMimeType?.startsWith('image/') ||
+                                    item.evidenceMimeType?.startsWith('video/')) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenEvidence(item, 'view')}
+                                      disabled={loadingEvidenceId === item.id}
+                                      className="min-h-[44px] flex-1 sm:flex-none px-4 py-2 rounded-xl bg-[#EDE9FF] border border-[#C7C2FA] text-tutu-highlight hover:bg-[#E2DCFF] text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                                    >
+                                      {loadingEvidenceId === item.id ? (
+                                        <Loader2 className="w-4 h-4 animate-spin" />
+                                      ) : (
+                                        <Eye className="w-4 h-4" />
+                                      )}
+                                      <span>
+                                        {item.evidenceMimeType?.startsWith('video/')
+                                          ? 'Reproduzir Vídeo'
+                                          : 'Visualizar Imagem'}
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEvidence(item, 'download')}
+                                    disabled={loadingEvidenceId === item.id}
+                                    className="min-h-[44px] flex-1 sm:flex-none px-4 py-2 rounded-xl bg-white border border-[#D2CEFA] text-tutu-light hover:border-tutu-highlight text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                                  >
+                                    {loadingEvidenceId === item.id ? (
+                                      <Loader2 className="w-4 h-4 animate-spin" />
+                                    ) : (
+                                      <Download className="w-4 h-4 text-tutu-highlight" />
+                                    )}
+                                    <span>
+                                      {item.evidenceMimeType === 'application/pdf'
+                                        ? 'Baixar PDF'
+                                        : 'Baixar Arquivo'}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                          <div className="text-[11px] text-tutu-light/65">
-                            {item.evidenceMimeType || 'application/octet-stream'} •{' '}
-                            {formatEvidenceSize(item.evidenceSizeBytes)}
-                            {item.evidenceDurationSeconds
-                              ? ` • Duração: ${item.evidenceDurationSeconds}s`
-                              : ''}
+
+                          {/* Coluna de Pontuação e Ações Administrativas */}
+                          <div className="flex flex-col gap-2.5 shrink-0 pt-3 lg:pt-0 border-t lg:border-t-0 border-[#E4E6F5] lg:min-w-[230px]">
+                            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#FAF9FF] border border-[#E4E6F5] text-sm">
+                              <span className="text-tutu-muted font-medium">Pontuação</span>
+                              <span className="font-display font-bold text-base text-tutu-highlight flex items-center gap-1">
+                                <Zap className="w-4 h-4 shrink-0" />+{formatPoints(item.pointsAwarded)}
+                              </span>
+                            </div>
+
+                            {typeof item.reversedPoints === 'number' && item.reversedPoints > 0 && (
+                              <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#FEF2F2] border border-[#FCA5A5] text-sm">
+                                <span className="text-[#991B1B] font-medium">Estornado</span>
+                                <span className="font-display font-bold text-base text-[#B91C1C]">
+                                  -{formatPoints(item.reversedPoints)}
+                                </span>
+                              </div>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => void handleApproveEvidence(item)}
+                              disabled={item.status !== 'Pendente' || approvingId === item.id}
+                              className="min-h-[48px] px-4 py-2.5 rounded-xl btn-tutu-lime text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-45"
+                              title="Homologar evidência na conferência final sem duplicar pontos"
+                            >
+                              {approvingId === item.id ? (
+                                <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                              ) : (
+                                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                              )}
+                              <span>{item.status === 'Aprovada' ? 'Conferida' : 'Aprovar Conferência'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRejectTarget(item);
+                                setRejectionReason('');
+                                setRejectError(null);
+                              }}
+                              disabled={!canRejectAndReverse}
+                              className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#FEF2F2] hover:bg-[#FEE2E2] border border-[#FCA5A5] text-[#B91C1C] text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-45 transition-colors"
+                            >
+                              <XCircle className="w-4 h-4 shrink-0" />
+                              <span>{item.status === 'Rejeitada' ? 'Já Estornada' : 'Rejeitar e Estornar'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDisqualifyTarget({
+                                  participantId: item.participantId,
+                                  participantName: item.participantName,
+                                });
+                                setDisqualifyReason('');
+                                setDisqualifyConfirmed(false);
+                                setDisqualifyError(null);
+                              }}
+                              disabled={isParticipantDisqualified}
+                              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white hover:bg-[#FEF2F2] border border-[#FCA5A5] text-[#991B1B] text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-45 transition-colors"
+                            >
+                              <Ban className="w-4 h-4 shrink-0" />
+                              <span>
+                                {isParticipantDisqualified
+                                  ? 'Já Desclassificado'
+                                  : 'Desclassificar Participante'}
+                              </span>
+                            </button>
                           </div>
                         </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {(item.evidenceMimeType?.startsWith('image/') ||
-                          item.evidenceMimeType?.startsWith('video/')) && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEvidence(item, 'view')}
-                            disabled={loadingEvidenceId === item.id}
-                            className="min-h-[36px] px-3 py-1.5 rounded-lg bg-tutu-lime/15 border border-tutu-lime/40 text-tutu-lime hover:bg-tutu-lime/25 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                          >
-                            {loadingEvidenceId === item.id ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Eye className="w-3.5 h-3.5" />
-                            )}
-                            <span>
-                              {item.evidenceMimeType?.startsWith('video/')
-                                ? 'Reproduzir Vídeo'
-                                : 'Visualizar Imagem'}
-                            </span>
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => handleOpenEvidence(item, 'download')}
-                          disabled={loadingEvidenceId === item.id}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg bg-tutu-dark/80 border border-tutu-secondary/50 text-tutu-light hover:border-tutu-lime text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                        >
-                          {loadingEvidenceId === item.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Download className="w-3.5 h-3.5 text-tutu-lime" />
-                          )}
-                          <span>
-                            {item.evidenceMimeType === 'application/pdf'
-                              ? 'Baixar PDF'
-                              : 'Baixar Arquivo'}
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Coluna de Pontuação e Ações Administrativas */}
-                <div className="flex flex-col gap-2.5 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-tutu-secondary/30 lg:min-w-[210px]">
-                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-tutu-dark border border-tutu-secondary/40 text-xs">
-                    <span className="text-tutu-light/70">Pontuação da missão</span>
-                    <span className="font-display font-bold text-sm text-tutu-lime flex items-center gap-1">
-                      <Zap className="w-3.5 h-3.5 shrink-0" />+{formatPoints(item.pointsAwarded)}
-                    </span>
+                      );
+                    })}
                   </div>
-
-                  {typeof item.reversedPoints === 'number' && item.reversedPoints > 0 && (
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-red-500/15 border border-red-400/40 text-xs">
-                      <span className="text-red-200">Estornado</span>
-                      <span className="font-display font-bold text-sm text-red-300">
-                        -{formatPoints(item.reversedPoints)}
-                      </span>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => void handleApproveEvidence(item)}
-                    disabled={item.status !== 'Pendente' || approvingId === item.id}
-                    className="min-h-[42px] px-4 py-2 rounded-xl btn-tutu-lime text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-40"
-                    title="Homologar evidência na conferência final sem duplicar pontos"
-                  >
-                    {approvingId === item.id ? (
-                      <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    )}
-                    <span>{item.status === 'Aprovada' ? 'Conferida' : 'Aprovar Conferência'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRejectTarget(item);
-                      setRejectionReason('');
-                      setRejectError(null);
-                    }}
-                    disabled={!canRejectAndReverse}
-                    className="min-h-[42px] px-4 py-2 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-400/40 text-red-200 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-40"
-                  >
-                    <XCircle className="w-4 h-4 shrink-0" />
-                    <span>{item.status === 'Rejeitada' ? 'Já Estornada' : 'Rejeitar e Estornar'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDisqualifyTarget({
-                        participantId: item.participantId,
-                        participantName: item.participantName,
-                      });
-                      setDisqualifyReason('');
-                      setDisqualifyConfirmed(false);
-                      setDisqualifyError(null);
-                    }}
-                    disabled={isParticipantDisqualified}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-tutu-dark hover:bg-red-950/60 border border-red-500/35 text-red-300/90 text-[11px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
-                  >
-                    <Ban className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      {isParticipantDisqualified
-                        ? 'Já Desclassificado'
-                        : 'Desclassificar Participante'}
-                    </span>
-                  </button>
-                </div>
+                )}
               </div>
             );
           })}
@@ -1054,14 +1212,14 @@ export const AdminValidationPage: React.FC = () => {
 
       {/* Modal de Visualização Segura de Imagem / Vídeo */}
       {previewModal && (
-        <div className="fixed inset-0 z-50 bg-tutu-dark/90 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="tutu-card max-w-4xl w-full p-4 sm:p-6 space-y-4 border-2 border-tutu-lime">
+        <div className="fixed inset-0 z-50 bg-[#1E1B3A]/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="tutu-card max-w-4xl w-full p-4 sm:p-6 space-y-4 border-2 border-[#C7C2FA]">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-tutu-lime block">
+                <span className="text-xs font-bold uppercase tracking-wider text-tutu-highlight block break-words">
                   {previewModal.participantName} — {previewModal.missionTitle}
                 </span>
-                <h3 className="font-display font-bold text-base sm:text-lg text-tutu-light truncate">
+                <h3 className="font-display font-bold text-base sm:text-lg text-tutu-light break-all">
                   {previewModal.fileName}
                 </h3>
               </div>
@@ -1071,13 +1229,13 @@ export const AdminValidationPage: React.FC = () => {
                   URL.revokeObjectURL(previewModal.url);
                   setPreviewModal(null);
                 }}
-                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-tutu-secondary/30 text-xs text-tutu-light hover:text-tutu-lime flex items-center gap-1 shrink-0"
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#F2F0FF] text-sm font-semibold text-tutu-light hover:text-tutu-highlight flex items-center gap-1.5 shrink-0"
               >
                 <X className="w-4 h-4" />
                 <span>Fechar</span>
               </button>
             </div>
-            <div className="rounded-xl overflow-hidden bg-tutu-dark border border-tutu-secondary/40 flex items-center justify-center max-h-[75vh]">
+            <div className="rounded-xl overflow-hidden bg-[#1E1B3A] border border-[#E4E6F5] flex items-center justify-center max-h-[75vh]">
               {previewModal.mimeType.startsWith('video/') ? (
                 <video
                   src={previewModal.url}
@@ -1099,17 +1257,17 @@ export const AdminValidationPage: React.FC = () => {
 
       {/* Modal de Rejeição e Estorno Automático */}
       {rejectTarget && (
-        <div className="fixed inset-0 z-50 bg-tutu-dark/90 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-[#1E1B3A]/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={(e) => void handleConfirmReject(e)}
-            className="tutu-card max-w-lg w-full p-5 sm:p-6 space-y-4 border-2 border-red-400/60"
+            className="tutu-card max-w-lg w-full p-5 sm:p-6 space-y-4 border-2 border-[#FCA5A5]"
           >
             <div className="flex items-start justify-between gap-3">
-              <div>
-                <span className="text-[11px] font-bold uppercase tracking-wider text-red-300 block">
+              <div className="min-w-0">
+                <span className="text-xs font-bold uppercase tracking-wider text-[#B91C1C] block">
                   Rejeitar Evidência e Estornar Missão
                 </span>
-                <h3 className="font-display font-bold text-lg text-tutu-light">
+                <h3 className="font-display font-bold text-lg text-tutu-light break-words">
                   {rejectTarget.participantName} — {rejectTarget.missionTitle}
                 </h3>
               </div>
@@ -1117,18 +1275,19 @@ export const AdminValidationPage: React.FC = () => {
                 type="button"
                 disabled={isSubmittingReject}
                 onClick={() => setRejectTarget(null)}
-                className="p-2 rounded-lg bg-tutu-secondary/30 text-tutu-light hover:text-tutu-lime disabled:opacity-40"
+                className="min-w-[44px] min-h-[44px] p-2 rounded-xl bg-[#F2F0FF] text-tutu-light hover:text-tutu-highlight flex items-center justify-center shrink-0 disabled:opacity-40"
+                aria-label="Fechar modal de rejeição"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/40 text-xs text-amber-100 leading-relaxed">
+            <div className="alert-warning text-sm leading-relaxed">
               Esta ação registrará transações compensatórias estornando exclusivamente os pontos creditados por esta missão ({formatPoints(rejectTarget.pointsAwarded)}), recalculando o Ranking Geral e o Ranking Diário sem afetar outras missões válidas.
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-tutu-light/85">
+              <label className="block text-sm font-semibold text-tutu-light">
                 Justificativa administrativa obrigatória (exibida ao participante) *
               </label>
               <textarea
@@ -1137,32 +1296,32 @@ export const AdminValidationPage: React.FC = () => {
                 value={rejectionReason}
                 onChange={(e) => setRejectionReason(e.target.value)}
                 placeholder="Ex.: A foto não comprova a atividade no estande ou está ilegível."
-                className="input-tutu text-xs"
+                className="input-tutu text-base"
               />
             </div>
 
             {rejectError && (
-              <div className="p-3 rounded-xl bg-red-500/15 border border-red-400/40 text-xs text-red-200 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-300" />
+              <div className="alert-danger text-sm flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{rejectError}</span>
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-2.5">
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-1">
               <button
                 type="button"
                 disabled={isSubmittingReject}
                 onClick={() => setRejectTarget(null)}
-                className="min-h-[40px] px-4 py-2 rounded-xl btn-tutu-outline text-xs disabled:opacity-40"
+                className="min-h-[48px] px-5 py-2.5 rounded-xl btn-tutu-outline text-sm font-semibold disabled:opacity-40"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
                 disabled={isSubmittingReject}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-red-500/85 hover:bg-red-500 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                {isSubmittingReject && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {isSubmittingReject && <Loader2 className="w-4 h-4 animate-spin" />}
                 <span>Confirmar Rejeição e Estorno</span>
               </button>
             </div>
@@ -1172,17 +1331,17 @@ export const AdminValidationPage: React.FC = () => {
 
       {/* Modal de Desclassificação Administrativa (separada do estorno) */}
       {disqualifyTarget && (
-        <div className="fixed inset-0 z-50 bg-tutu-dark/90 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-[#1E1B3A]/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={(e) => void handleConfirmDisqualify(e)}
-            className="tutu-card max-w-lg w-full p-5 sm:p-6 space-y-4 border-2 border-red-500/70"
+            className="tutu-card max-w-lg w-full p-5 sm:p-6 space-y-4 border-2 border-[#EF4444]"
           >
             <div className="flex items-start justify-between gap-3">
-              <div>
-                <span className="text-[11px] font-bold uppercase tracking-wider text-red-300 block">
+              <div className="min-w-0">
+                <span className="text-xs font-bold uppercase tracking-wider text-[#B91C1C] block">
                   Medida Administrativa Grave • Desclassificação
                 </span>
-                <h3 className="font-display font-bold text-lg text-tutu-light">
+                <h3 className="font-display font-bold text-lg text-tutu-light break-words">
                   Desclassificar {disqualifyTarget.participantName}
                 </h3>
               </div>
@@ -1190,18 +1349,19 @@ export const AdminValidationPage: React.FC = () => {
                 type="button"
                 disabled={isSubmittingDisqualify}
                 onClick={() => setDisqualifyTarget(null)}
-                className="p-2 rounded-lg bg-tutu-secondary/30 text-tutu-light hover:text-tutu-lime disabled:opacity-40"
+                className="min-w-[44px] min-h-[44px] p-2 rounded-xl bg-[#F2F0FF] text-tutu-light hover:text-tutu-highlight flex items-center justify-center shrink-0 disabled:opacity-40"
+                aria-label="Fechar modal de desclassificação"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="p-3 rounded-xl bg-red-500/15 border border-red-400/40 text-xs text-red-100 leading-relaxed">
+            <div className="alert-danger text-sm leading-relaxed">
               O participante será removido imediatamente do Ranking Geral e do Ranking Diário e ficará impedido de iniciar missões ou enviar evidências. Todo o histórico permanecerá preservado para auditoria.
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-tutu-light/85">
+              <label className="block text-sm font-semibold text-tutu-light">
                 Justificativa administrativa obrigatória (mínimo 5 caracteres) *
               </label>
               <textarea
@@ -1210,44 +1370,44 @@ export const AdminValidationPage: React.FC = () => {
                 value={disqualifyReason}
                 onChange={(e) => setDisqualifyReason(e.target.value)}
                 placeholder="Ex.: Fraude recorrente identificada na conferência de evidências."
-                className="input-tutu text-xs"
+                className="input-tutu text-base"
               />
             </div>
 
-            <label className="flex items-start gap-2.5 text-xs text-tutu-light/90 cursor-pointer p-3 rounded-xl bg-tutu-dark/70 border border-tutu-secondary/40">
+            <label className="flex items-start gap-3 text-sm text-tutu-light cursor-pointer p-3.5 rounded-xl bg-[#FAF9FF] border border-[#D2CEFA]">
               <input
                 type="checkbox"
                 checked={disqualifyConfirmed}
                 onChange={(e) => setDisqualifyConfirmed(e.target.checked)}
-                className="mt-0.5 accent-red-500"
+                className="mt-1 w-5 h-5 accent-[#DC2626] shrink-0"
               />
-              <span>
+              <span className="leading-relaxed">
                 Confirmo explicitamente a desclassificação administrativa deste participante e estou ciente de que a ação é registrada com meu usuário e data/hora.
               </span>
             </label>
 
             {disqualifyError && (
-              <div className="p-3 rounded-xl bg-red-500/15 border border-red-400/40 text-xs text-red-200 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-300" />
+              <div className="alert-danger text-sm flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{disqualifyError}</span>
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-2.5">
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-1">
               <button
                 type="button"
                 disabled={isSubmittingDisqualify}
                 onClick={() => setDisqualifyTarget(null)}
-                className="min-h-[40px] px-4 py-2 rounded-xl btn-tutu-outline text-xs disabled:opacity-40"
+                className="min-h-[48px] px-5 py-2.5 rounded-xl btn-tutu-outline text-sm font-semibold disabled:opacity-40"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
                 disabled={isSubmittingDisqualify || !disqualifyConfirmed}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                {isSubmittingDisqualify && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {isSubmittingDisqualify && <Loader2 className="w-4 h-4 animate-spin" />}
                 <span>Confirmar Desclassificação</span>
               </button>
             </div>

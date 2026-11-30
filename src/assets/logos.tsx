@@ -1,12 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Sparkles, Feather, Cpu, Orbit, Building2 } from 'lucide-react';
+import { useAppStore } from '../hooks/useAppStore';
+import { resolveEventIdentity } from '../utils/eventBranding';
 
 export const TutuBrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg' }> = () => {
+  const { eventSettings, startups } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
+
   return (
-    <div className="inline-flex items-center gap-2 select-none">
+    <div className="inline-flex items-center gap-2 select-none min-w-0">
       <Sparkles className="w-4 h-4 text-tutu-lime shrink-0" />
-      <span className="font-display font-bold text-sm sm:text-base tracking-wider text-[#FFFFFF]">
-        DESAFIO GLOBAL 2026
+      <span className="font-display font-bold text-sm sm:text-base tracking-wider text-tutu-light uppercase truncate">
+        {identity.eventName}
+      </span>
+      <span className="hidden sm:inline-block text-xs font-semibold text-tutu-muted truncate">
+        • {identity.organizationName}
       </span>
     </div>
   );
@@ -87,9 +95,9 @@ export const StartupAvatarBadge: React.FC<{
 
   if (normalized.includes('EXDEV') || normalized.includes('TUTU')) {
     return (
-      <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-tutu-secondary border border-[#C8FFD2]/50 flex flex-col items-center justify-center text-[#FFFFFF] shrink-0">
-        <Sparkles className="w-4 h-4 text-[#C8FFD2] mb-0.5" />
-        <span className="font-display font-bold text-[10px] tracking-wider text-[#FFFFFF]">
+      <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-[#ECEBFE] border border-[#D2CEFA] flex flex-col items-center justify-center text-[#5B4FE0] shrink-0">
+        <Sparkles className="w-4 h-4 text-[#7266E8] mb-0.5" />
+        <span className="font-display font-bold text-[10px] tracking-wider text-[#5B4FE0]">
           EXDEV
         </span>
       </div>
@@ -98,9 +106,9 @@ export const StartupAvatarBadge: React.FC<{
 
   if (normalized.includes('SIGN')) {
     return (
-      <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-tutu-secondary border border-[#C8FFD2]/50 flex flex-col items-center justify-center text-[#FFFFFF] shrink-0">
-        <Building2 className="w-4 h-4 text-[#C8FFD2] mb-0.5" />
-        <span className="font-display font-bold text-[10px] tracking-wider text-[#FFFFFF]">
+      <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-[#ECEBFE] border border-[#D2CEFA] flex flex-col items-center justify-center text-[#5B4FE0] shrink-0">
+        <Building2 className="w-4 h-4 text-[#7266E8] mb-0.5" />
+        <span className="font-display font-bold text-[10px] tracking-wider text-[#5B4FE0]">
           SIGN
         </span>
       </div>
@@ -109,9 +117,9 @@ export const StartupAvatarBadge: React.FC<{
 
   if (normalized.includes('ESCREVA') || normalized.includes('ESCREVE')) {
     return (
-      <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-tutu-secondary border border-tutu-blue/60 flex flex-col items-center justify-center text-[#FFFFFF] shrink-0">
-        <Feather className="w-4 h-4 text-[#C8FFD2] mb-0.5" />
-        <span className="font-display font-bold text-[9px] tracking-wider text-[#FFFFFF]">
+      <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-[#F5EBFB] border border-[#E2C6F5] flex flex-col items-center justify-center text-[#8A3FB8] shrink-0">
+        <Feather className="w-4 h-4 text-[#A46CE8] mb-0.5" />
+        <span className="font-display font-bold text-[9px] tracking-wider text-[#8A3FB8]">
           ESCREVA
         </span>
       </div>
@@ -120,9 +128,9 @@ export const StartupAvatarBadge: React.FC<{
 
   if (normalized.includes('FUTURIZE')) {
     return (
-      <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-tutu-secondary border border-tutu-blue/60 flex flex-col items-center justify-center text-[#FFFFFF] shrink-0">
-        <Orbit className="w-4 h-4 text-[#C8FFD2] mb-0.5" />
-        <span className="font-display font-bold text-[10px] tracking-wider text-[#FFFFFF]">
+      <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-[#ECEBFE] border border-[#D2CEFA] flex flex-col items-center justify-center text-[#5B4FE0] shrink-0">
+        <Orbit className="w-4 h-4 text-[#7266E8] mb-0.5" />
+        <span className="font-display font-bold text-[10px] tracking-wider text-[#5B4FE0]">
           FUTUR
         </span>
       </div>
@@ -133,12 +141,12 @@ export const StartupAvatarBadge: React.FC<{
     <div
       className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl ${
         isGuest
-          ? 'bg-tutu-dark border-dashed border-2 border-[#C8FFD2]/60'
-          : 'bg-tutu-secondary border border-tutu-blue/50'
-      } flex flex-col items-center justify-center text-[#FFFFFF] shrink-0`}
+          ? 'bg-tutu-dark border-dashed border-2 border-[#C7C2F6]'
+          : 'bg-[#ECEBFE] border border-[#D2CEFA]'
+      } flex flex-col items-center justify-center text-[#5B4FE0] shrink-0`}
     >
-      <Cpu className="w-4 h-4 text-[#C8FFD2] mb-0.5" />
-      <span className="font-display font-bold text-[10px] tracking-wider text-[#FFFFFF]">
+      <Cpu className="w-4 h-4 text-[#7266E8] mb-0.5" />
+      <span className="font-display font-bold text-[10px] tracking-wider text-[#5B4FE0]">
         {logoText.slice(0, 5)}
       </span>
     </div>

@@ -1,6 +1,7 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useEffect } from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { AppStoreProvider } from './hooks/useAppStore';
+import { AppStoreProvider, useAppStore } from './hooks/useAppStore';
+import { resolveEventIdentity } from './utils/eventBranding';
 import { ToastContainer } from './components/UI';
 import { RequireAdminRoute } from './components/RequireAdminRoute';
 import { RequireParticipantRoute } from './components/RequireParticipantRoute';
@@ -62,14 +63,26 @@ const AdminGovernancePage = lazy(() =>
 );
 
 const RouteLoadingFallback: React.FC = () => (
-  <div className="min-h-screen bg-[#071812] text-tutu-light flex items-center justify-center p-6">
-    <div className="text-xs font-medium text-tutu-light/70 animate-pulse">Carregando...</div>
+  <div className="min-h-screen bg-tutu-dark text-tutu-light flex items-center justify-center p-6">
+    <div className="text-sm font-medium text-tutu-muted animate-pulse">Carregando...</div>
   </div>
 );
+
+const DocumentTitleSync: React.FC = () => {
+  const { eventSettings, startups } = useAppStore();
+
+  useEffect(() => {
+    const identity = resolveEventIdentity(eventSettings, startups);
+    document.title = `${identity.eventName} — ${identity.organizationName} | Plataforma de Eventos`;
+  }, [eventSettings, startups]);
+
+  return null;
+};
 
 export const App: React.FC = () => {
   return (
     <AppStoreProvider>
+      <DocumentTitleSync />
       <HashRouter>
         <ToastContainer />
         <Suspense fallback={<RouteLoadingFallback />}>

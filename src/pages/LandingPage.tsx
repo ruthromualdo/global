@@ -11,6 +11,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useAppStore } from '../hooks/useAppStore';
+import { resolveEventIdentity } from '../utils/eventBranding';
 
 interface HowToStep {
   number: string;
@@ -41,7 +42,7 @@ const HOW_TO_PARTICIPATE_STEPS: HowToStep[] = [
     label: 'ETAPA 03 — PARTICIPE E CONQUISTE',
     title: 'Participe e Conquiste',
     description:
-      'Visite as startups, escaneie os QR Codes, complete missões, acumule pontos e acompanhe sua evolução no ranking.',
+      'Visite as startups, complete as missões enviando sua foto ou resposta, acumule pontos e acompanhe sua evolução no ranking.',
     icon: Trophy,
   },
 ];
@@ -49,7 +50,8 @@ const HOW_TO_PARTICIPATE_STEPS: HowToStep[] = [
 const AUTO_ADVANCE_INTERVAL_MS = 6000;
 
 export const LandingPage: React.FC = () => {
-  const { eventSettings } = useAppStore();
+  const { eventSettings, startups } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
   const [isHoverPaused, setIsHoverPaused] = useState(false);
@@ -111,27 +113,27 @@ export const LandingPage: React.FC = () => {
 
   return (
     <section className="relative w-full py-4 sm:py-6 lg:py-8 overflow-hidden">
-      {/* 1. Fundo e Atmosfera: Padrão sutil + Brilhos radiais em verde menta */}
+      {/* 1. Fundo e Atmosfera: Padrão sutil + Brilhos radiais em lavanda e orquídea */}
       <div
         aria-hidden="true"
-        className="absolute inset-0 pointer-events-none opacity-[0.09]"
+        className="absolute inset-0 pointer-events-none opacity-[0.07]"
         style={{
-          backgroundImage: `radial-gradient(#397B55 1px, transparent 1px)`,
+          backgroundImage: `radial-gradient(#7266E8 1px, transparent 1px)`,
           backgroundSize: '24px 24px',
         }}
       />
       <div
         aria-hidden="true"
-        className="absolute -top-32 left-1/4 w-[550px] h-[550px] rounded-full pointer-events-none blur-3xl opacity-[0.07]"
+        className="absolute -top-32 left-1/4 w-[550px] h-[550px] rounded-full pointer-events-none blur-3xl opacity-[0.14]"
         style={{
-          background: 'radial-gradient(circle, #C8FFD2 0%, transparent 70%)',
+          background: 'radial-gradient(circle, #7266E8 0%, transparent 70%)',
         }}
       />
       <div
         aria-hidden="true"
-        className="absolute top-1/4 -right-24 w-[480px] h-[480px] rounded-full pointer-events-none blur-3xl opacity-[0.07]"
+        className="absolute top-1/4 -right-24 w-[480px] h-[480px] rounded-full pointer-events-none blur-3xl opacity-[0.12]"
         style={{
-          background: 'radial-gradient(circle, #C8FFD2 0%, transparent 70%)',
+          background: 'radial-gradient(circle, #D466E8 0%, transparent 70%)',
         }}
       />
 
@@ -139,40 +141,46 @@ export const LandingPage: React.FC = () => {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-start">
           {/* Coluna Esquerda: Conteúdo Principal */}
           <div className="lg:col-span-7 space-y-3.5 sm:space-y-4 lg:space-y-5 min-w-0">
-            {/* Topo: APENAS o badge em pílula "• UMA INICIATIVA EX-DEVEDOR" */}
+            {/* Topo: Badge dinâmico da organização ativa */}
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-tutu-secondary/50 border border-tutu-blue/60 text-[10px] sm:text-[11px] font-bold tracking-wider text-tutu-muted uppercase">
               <span className="w-1.5 h-1.5 rounded-full bg-tutu-lime shrink-0" />
-              <span>UMA INICIATIVA EX-DEVEDOR</span>
+              <span>UMA INICIATIVA {identity.organizationName.toUpperCase()}</span>
             </div>
 
             {/* Título Principal com Sublinhado Refinado em "Conquiste." */}
-            <h1 className="font-display font-bold text-3xl sm:text-5xl lg:text-[3.5rem] tracking-tight text-[#FFFFFF] leading-[1.08]">
+            <h1 className="font-display font-bold text-3xl sm:text-5xl lg:text-[3.5rem] tracking-tight text-tutu-light leading-[1.08]">
               Explore.
               <span className="block">Descubra.</span>
               <span className="relative inline-block text-tutu-lime mt-0.5">
                 Conquiste.
                 <span
                   aria-hidden="true"
-                  className="absolute left-0 -bottom-1 w-full h-[2.5px] bg-tutu-lime rounded-full shadow-[0_0_10px_rgba(200,255,210,0.45)]"
+                  className="absolute left-0 -bottom-1 w-full h-[3px] bg-tutu-lime/70 rounded-full"
                 />
               </span>
             </h1>
 
-            <p className="text-xs sm:text-sm lg:text-base text-tutu-muted max-w-xl leading-relaxed">
-              Conheça o ecossistema empreendedor de um jeito inédito no Desafio Ex-Devedor. Conecte-se com startups inovadoras, experimente soluções tecnológicas nos estandes, cumpra missões e acompanhe sua evolução no ranking geral.
+            <p className="body-fluid text-tutu-muted max-w-xl">
+              {identity.isSingleOrganization
+                ? `Participe das missões do ${identity.eventName}, envie suas evidências pelo celular, acumule pontos e acompanhe sua posição no ranking.`
+                : `Participe do ${identity.eventName}, complete missões rápidas pelo celular, acumule pontos e acompanhe sua posição no ranking.`}
             </p>
 
-            {/* Data e Local: Sem bordas de caixa, alinhamento limpo */}
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4 pt-0.5 text-xs sm:text-sm text-tutu-muted">
-              <div className="flex items-center gap-2 min-w-0">
-                <Calendar className="w-4 h-4 text-tutu-lime shrink-0" />
-                <span className="font-medium text-[#FFFFFF]">{eventSettings.dates}</span>
-              </div>
-              <span className="hidden sm:inline-block w-1 h-1 rounded-full bg-tutu-lime/40" />
+            {/* Evento, Data e Local dinâmicos */}
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4 pt-0.5 text-sm text-tutu-muted">
+              {identity.displayDates && (
+                <>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Calendar className="w-4 h-4 text-tutu-lime shrink-0" />
+                    <span className="font-semibold text-tutu-light">{identity.displayDates}</span>
+                  </div>
+                  <span className="hidden sm:inline-block w-1 h-1 rounded-full bg-tutu-lime/40" />
+                </>
+              )}
               <div className="flex items-center gap-2 min-w-0">
                 <MapPin className="w-4 h-4 text-tutu-lime shrink-0" />
-                <span className="font-medium text-[#FFFFFF]">
-                  {eventSettings.location} • {eventSettings.city}
+                <span className="font-semibold text-tutu-light">
+                  {identity.displayLocation}
                 </span>
               </div>
             </div>
@@ -210,33 +218,33 @@ export const LandingPage: React.FC = () => {
                 </span>
               </div>
 
-              {/* Box Interno com Fundo Verde Menta Claro e Glow Sutil */}
+              {/* Box Interno em Índigo-Lavanda Suave (identidade visual da referência) */}
               <div
                 key={currentStep.number}
                 aria-live={isAutoCycleActive ? 'off' : 'polite'}
-                className={`min-h-[175px] sm:min-h-[190px] flex flex-col justify-between p-4 sm:p-5 rounded-2xl bg-[#E8FFF0] border border-[#A4F0B5]/80 shadow-[0_0_25px_rgba(164,240,181,0.25)] ${
+                className={`min-h-[175px] sm:min-h-[190px] flex flex-col justify-between p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-[#766AE9] to-[#8C7AEF] border border-[#9E90F5]/60 shadow-[0_12px_28px_rgba(114,102,232,0.26)] ${
                   prefersReducedMotion ? '' : 'transition-opacity duration-300 ease-out'
                 }`}
               >
                 <div className="flex items-center justify-between gap-3">
-                  <span className="px-2.5 sm:px-3 py-1 rounded-lg bg-[#071812]/10 border border-[#071812]/15 text-[#071812] font-bold text-[11px] sm:text-xs tracking-wider uppercase break-words">
+                  <span className="px-2.5 sm:px-3 py-1 rounded-lg bg-white/15 border border-white/25 text-white font-bold text-[11px] sm:text-xs tracking-wider uppercase break-words backdrop-blur-sm">
                     {currentStep.label}
                   </span>
-                  <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#071812]/10 border border-[#071812]/15 flex items-center justify-center text-[#071812] shrink-0 shadow-sm">
+                  <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center text-white shrink-0 shadow-sm backdrop-blur-sm">
                     <StepIcon className="w-5 h-5 sm:w-5 sm:h-5" />
                   </div>
                 </div>
 
                 <div className="space-y-1.5 mt-3">
                   <div className="flex items-baseline gap-2">
-                    <span className="font-display font-bold text-xl sm:text-2xl text-[#071812] shrink-0">
+                    <span className="font-display font-bold text-xl sm:text-2xl text-white shrink-0">
                       {currentStep.number}.
                     </span>
-                    <h2 className="font-display font-bold text-lg sm:text-xl text-[#071812] break-words">
+                    <h2 className="font-display font-bold text-lg sm:text-xl !text-white break-words">
                       {currentStep.title}
                     </h2>
                   </div>
-                  <p className="text-xs sm:text-sm text-[#071812]/85 font-medium leading-relaxed">
+                  <p className="text-xs sm:text-sm text-white/90 font-medium leading-relaxed">
                     {currentStep.description}
                   </p>
                 </div>

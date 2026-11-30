@@ -9,11 +9,13 @@ import {
   Users,
 } from 'lucide-react';
 import { useAppStore } from '../../hooks/useAppStore';
+import { resolveEventIdentity } from '../../utils/eventBranding';
 import { downloadCsv } from '../../utils/csvExport';
 import { formatNumber, formatPoints } from '../../utils/formatters';
 
 export const AdminReportsPage: React.FC = () => {
-  const { adminMetrics, publicRanking, notify } = useAppStore();
+  const { adminMetrics, publicRanking, eventSettings, startups, notify } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
 
   const avgDurationLabel =
     adminMetrics.averageCompletionSeconds === null
@@ -104,7 +106,7 @@ export const AdminReportsPage: React.FC = () => {
 
         <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 shrink-0">
           <button
-            onClick={() => handleSimulatedExport('CSV', 'Consolidado Geral Desafio Global 2026')}
+            onClick={() => handleSimulatedExport('CSV', `Consolidado Geral ${identity.eventName}`)}
             className="min-h-[44px] px-4 py-2.5 rounded-xl btn-tutu-lime text-xs flex items-center justify-center gap-2"
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />

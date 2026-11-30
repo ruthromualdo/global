@@ -624,13 +624,21 @@ function allocateByRelativeWeights(total, weights) {
   }
   return result;
 }
-function distributeWeightedCircuitPoints(weights) {
+function distributeWeightedCircuitPoints(weights, options = {}) {
   if (!Array.isArray(weights) || weights.length < 1) {
     throw new Error("A quantidade de miss\xF5es deve ser um n\xFAmero inteiro maior ou igual a 1.");
   }
-  const unlockAlloc = allocateByRelativeWeights(TOTAL_UNLOCK_POINTS, weights);
-  const completionAlloc = allocateByRelativeWeights(TOTAL_COMPLETION_POINTS, weights);
-  const speedBonusAlloc = allocateByRelativeWeights(TOTAL_SPEED_BONUS_POINTS, weights);
+  const totalPoints = options.totalPoints ?? TOTAL_CIRCUIT_POINTS;
+  const enableSpeedBonus = options.enableSpeedBonus ?? true;
+  const totalUnlock = options.totalUnlockPoints ?? TOTAL_UNLOCK_POINTS;
+  const totalSpeed = enableSpeedBonus ? TOTAL_SPEED_BONUS_POINTS : 0;
+  const totalCompletion = totalPoints - totalUnlock - totalSpeed;
+  if (totalCompletion < 0) {
+    throw new Error("Distribui\xE7\xE3o de pontos inv\xE1lida: totalCompletion negativo.");
+  }
+  const unlockAlloc = allocateByRelativeWeights(totalUnlock, weights);
+  const completionAlloc = allocateByRelativeWeights(totalCompletion, weights);
+  const speedBonusAlloc = enableSpeedBonus ? allocateByRelativeWeights(totalSpeed, weights) : weights.map(() => 0);
   const result = [];
   for (let i = 0; i < weights.length; i++) {
     const unlockPoints = unlockAlloc[i];
@@ -929,8 +937,8 @@ var OFFICIAL_MISSIONS_2026 = [
     trackId: "ex_devedor",
     sequenceOrder: 3,
     title: "Tutu na pr\xE1tica",
-    description: "Fa\xE7a uma pergunta ao Tutu sobre organiza\xE7\xE3o financeira. Depois, conte qual foi sua pergunta e o que aprendeu com a resposta.",
-    completionCriteria: "Evid\xEAncia obrigat\xF3ria: resposta em texto relatando sua pergunta ao Tutu e o que aprendeu.",
+    description: "Fa\xE7a uma pergunta ao Tutu sobre organiza\xE7\xE3o financeira e envie um print da intera\xE7\xE3o com o Tutu.",
+    completionCriteria: "Evid\xEAncia obrigat\xF3ria: print da intera\xE7\xE3o com o Tutu. Restri\xE7\xE3o: n\xE3o exponha dados financeiros ou informa\xE7\xF5es pessoais sens\xEDveis.",
     startupId: "st-ex-devedor-2026",
     startupName: "Ex Devedor",
     category: "Experimenta\xE7\xE3o",
@@ -938,7 +946,8 @@ var OFFICIAL_MISSIONS_2026 = [
     timerMinutes: 4,
     estimatedTime: "4 min",
     requiresEvidence: true,
-    evidenceType: "text",
+    evidenceType: "print",
+    externalLink: "https://tutu.exdevedor.com/login",
     active: true
   },
   // ==================== TRILHA 2: SIGN ====================
@@ -2029,6 +2038,22 @@ function closeDatabaseGracefully() {
   }
 }
 var MAX_PARTICIPANT_POINTS = 1e3;
+var CURRENT_PRIVACY_NOTICE_VERSION = "v1-2026-11";
+function validatePrivacyNoticeAcceptance(payload) {
+  if (payload.privacyNoticeAccepted !== true) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      code: "PRIVACY_NOTICE_REQUIRED",
+      error: "\xC9 obrigat\xF3rio declarar ci\xEAncia do Aviso de Privacidade antes de concluir o cadastro."
+    };
+  }
+  return {
+    ok: true,
+    acceptedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    version: CURRENT_PRIVACY_NOTICE_VERSION
+  };
+}
 var MISSION_UNLOCK_POINTS = 20;
 var MISSION_COMPLETION_POINTS = 180;
 var MISSION_MAX_SPEED_BONUS = 50;
@@ -2043,7 +2068,10 @@ function ensureColumnExists(tableName, columnName, columnDefinition) {
   }
 }
 function getMissionConfiguredDurationSeconds(missionId) {
-  const missionRow = db.prepare("SELECT timer_minutes FROM missions WHERE id = ? LIMIT 1").get(missionId);
+  const missionRow = db.prepare("SELECT timer_minutes, timer_enabled FROM missions WHERE id = ? LIMIT 1").get(missionId);
+  if (missionRow && missionRow.timer_enabled !== void 0 && missionRow.timer_enabled !== null && Number(missionRow.timer_enabled) === 0) {
+    return 0;
+  }
   if (missionRow && missionRow.timer_minutes !== null && missionRow.timer_minutes !== void 0) {
     const min = Math.max(
       MIN_MISSION_TIMER_MINUTES,
@@ -2295,6 +2323,56 @@ function reconcileLegacyFirstMissionUnlockPointsInDb() {
     throw err;
   }
 }
+function provisionInitialAdminInDb(targetDb = db, env = process.env) {
+  const envAdminEmail = env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase();
+  const envAdminPassword = env.ADMIN_INITIAL_PASSWORD;
+  const envAdminName = env.ADMIN_INITIAL_NAME?.trim() || "Administrador Geral";
+  if (!envAdminEmail || !envAdminPassword) {
+    return "skipped_unconfigured";
+  }
+  if (envAdminPassword.length < 8) {
+    console.warn(
+      "[RBAC] ADMIN_INITIAL_PASSWORD deve possuir no m\xEDnimo 8 caracteres. Provisionamento ignorado."
+    );
+    return "skipped_weak_password";
+  }
+  const existingUser = targetDb.prepare("SELECT id FROM participants WHERE LOWER(email) = ?").get(envAdminEmail);
+  if (existingUser) {
+    console.log(
+      `[RBAC] Conta existente preservada na inicializa\xE7\xE3o (sem redefini\xE7\xE3o autom\xE1tica de senha): ${envAdminEmail}`
+    );
+    return "skipped_existing";
+  }
+  const passwordHash = hashPassword(envAdminPassword);
+  const adminId = `admin-${Date.now()}`;
+  const initials = envAdminName.split(/\s+/).map((p) => p[0]).join("").slice(0, 2).toUpperCase();
+  const nowStr = (/* @__PURE__ */ new Date()).toLocaleString("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+  targetDb.prepare(`
+      INSERT INTO participants (
+        id, name, nickname, email, password_hash, role, avatar, points,
+        ranking_position, completed_missions_count, visited_startups_json,
+        registered_at, status,
+        show_nickname_in_public_ranking, allow_activity_notifications,
+        share_startup_interests, is_current_session
+      ) VALUES (?, ?, ?, ?, ?, 'ADMIN', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 0)
+    `).run(
+    adminId,
+    envAdminName,
+    envAdminName.split(/\s+/)[0],
+    envAdminEmail,
+    passwordHash,
+    initials || "AD",
+    nowStr
+  );
+  console.log(`[RBAC] Primeira conta administrativa criada via ambiente: ${envAdminEmail}`);
+  return "created";
+}
 function initializeDatabase() {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
@@ -2312,74 +2390,7 @@ function initializeDatabase() {
     if (!participantCols.some((c) => c.name === "startup_id")) {
       db.exec("ALTER TABLE participants ADD COLUMN startup_id TEXT;");
     }
-    const envAdminEmail = process.env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase();
-    const envAdminPassword = process.env.ADMIN_INITIAL_PASSWORD;
-    const envAdminName = process.env.ADMIN_INITIAL_NAME?.trim() || "Administrador Geral";
-    if (envAdminEmail && envAdminPassword) {
-      if (envAdminPassword.length < 8) {
-        console.warn(
-          "[RBAC] ADMIN_INITIAL_PASSWORD deve possuir no m\xEDnimo 8 caracteres. Provisionamento ignorado."
-        );
-      } else {
-        const passwordHash = hashPassword(envAdminPassword);
-        const existingUser = db.prepare("SELECT id FROM participants WHERE LOWER(email) = ?").get(envAdminEmail);
-        if (existingUser) {
-          db.prepare(
-            "UPDATE participants SET role = 'ADMIN', password_hash = ?, status = 'Ativo' WHERE id = ?"
-          ).run(passwordHash, existingUser.id);
-          console.log(`[RBAC] Conta administrativa atualizada via ambiente: ${envAdminEmail}`);
-        } else {
-          const adminId = `admin-${Date.now()}`;
-          const initials = envAdminName.split(/\s+/).map((p) => p[0]).join("").slice(0, 2).toUpperCase();
-          const nowStr = (/* @__PURE__ */ new Date()).toLocaleString("pt-BR", {
-            day: "2-digit",
-            month: "2-digit",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit"
-          });
-          db.prepare(`
-            INSERT INTO participants (
-              id, name, nickname, email, password_hash, role, avatar, points,
-              ranking_position, completed_missions_count, visited_startups_json,
-              registered_at, status,
-              show_nickname_in_public_ranking, allow_activity_notifications,
-              share_startup_interests, is_current_session
-            ) VALUES (?, ?, ?, ?, ?, 'ADMIN', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 0)
-          `).run(
-            adminId,
-            envAdminName,
-            envAdminName.split(/\s+/)[0],
-            envAdminEmail,
-            passwordHash,
-            initials || "AD",
-            nowStr
-          );
-          console.log(`[RBAC] Primeira conta administrativa criada via ambiente: ${envAdminEmail}`);
-        }
-      }
-    }
-    const defaultGlobalAdminEmail = "global@unne.cloud";
-    const existingGlobalAdmin = db.prepare("SELECT id FROM participants WHERE LOWER(email) = ?").get(defaultGlobalAdminEmail);
-    if (!existingGlobalAdmin) {
-      const globalAdminHash = hashPassword("Gl0b4l2026");
-      const nowStr = (/* @__PURE__ */ new Date()).toLocaleString("pt-BR", {
-        day: "2-digit",
-        month: "2-digit",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit"
-      });
-      db.prepare(`
-        INSERT INTO participants (
-          id, name, nickname, email, password_hash, role, avatar, points,
-          ranking_position, completed_missions_count, visited_startups_json,
-          registered_at, status,
-          show_nickname_in_public_ranking, allow_activity_notifications,
-          share_startup_interests, is_current_session
-        ) VALUES ('admin-global', 'Global', 'Global', ?, ?, 'ADMIN', 'GL', 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 0)
-      `).run(defaultGlobalAdminEmail, globalAdminHash, nowStr);
-    }
+    provisionInitialAdminInDb(db, process.env);
     const settingsCount = db.prepare("SELECT COUNT(*) as total FROM event_settings").get().total;
     if (settingsCount === 0) {
       db.prepare(`
@@ -2514,6 +2525,8 @@ function initializeDatabase() {
     ensureColumnExists("missions", "is_surprise", "INTEGER NOT NULL DEFAULT 0");
     ensureColumnExists("missions", "external_link", "TEXT");
     ensureColumnExists("missions", "required_evidence_count", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumnExists("missions", "available_from", "TEXT");
+    ensureColumnExists("missions", "timer_enabled", "INTEGER NOT NULL DEFAULT 1");
     db.prepare(
       "UPDATE missions SET required_evidence_count = 3 WHERE id = 'ms-2026-bonus-05'"
     ).run();
@@ -2628,6 +2641,9 @@ function initializeDatabase() {
     ensureColumnExists("participants", "image_publicity_consent", "INTEGER NOT NULL DEFAULT 0");
     ensureColumnExists("participants", "image_publicity_consent_updated_at", "TEXT");
     ensureColumnExists("participants", "image_publicity_consent_version", "TEXT");
+    ensureColumnExists("participants", "privacy_notice_accepted", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumnExists("participants", "privacy_notice_accepted_at", "TEXT");
+    ensureColumnExists("participants", "privacy_notice_version", "TEXT");
     ensureColumnExists("participants", "disqualified_at", "TEXT");
     ensureColumnExists("participants", "disqualified_by", "TEXT");
     ensureColumnExists("participants", "disqualification_reason", "TEXT");
@@ -2719,6 +2735,19 @@ function initializeDatabase() {
         "[SQLite] Cat\xE1logo Oficial 2026 (3 startups e 14 miss\xF5es em 4 trilhas) aplicado automaticamente."
       );
     }
+    db.prepare(`
+      UPDATE missions
+      SET description = ?,
+          completion_criteria = ?,
+          requires_evidence = 1,
+          evidence_type = 'print',
+          external_link = COALESCE(external_link, 'https://tutu.exdevedor.com/login')
+      WHERE id = 'ms-2026-exdev-03'
+        AND (evidence_type = 'text' OR completion_criteria LIKE '%print da tela do Tutu%')
+    `).run(
+      "Fa\xE7a uma pergunta ao Tutu sobre organiza\xE7\xE3o financeira e envie um print da intera\xE7\xE3o com o Tutu.",
+      "Evid\xEAncia obrigat\xF3ria: print da intera\xE7\xE3o com o Tutu. Restri\xE7\xE3o: n\xE3o exponha dados financeiros ou informa\xE7\xF5es pessoais sens\xEDveis."
+    );
     ensureDailyRankingSchema(db);
     ensureDailyRankingsClosedUpTo(db);
     ensureEvidenceStorageDir();
@@ -2759,7 +2788,10 @@ function mapParticipantRow(row) {
     },
     imagePublicityConsent: Boolean(row.image_publicity_consent),
     imagePublicityConsentUpdatedAt: row.image_publicity_consent_updated_at ? String(row.image_publicity_consent_updated_at) : null,
-    imagePublicityConsentVersion: row.image_publicity_consent_version ? String(row.image_publicity_consent_version) : null
+    imagePublicityConsentVersion: row.image_publicity_consent_version ? String(row.image_publicity_consent_version) : null,
+    privacyNoticeAccepted: Boolean(row.privacy_notice_accepted),
+    privacyNoticeAcceptedAt: row.privacy_notice_accepted_at ? String(row.privacy_notice_accepted_at) : null,
+    privacyNoticeVersion: row.privacy_notice_version ? String(row.privacy_notice_version) : null
   };
 }
 function mapStartupRow(row) {
@@ -2808,6 +2840,7 @@ function mapMissionRow(row) {
     qrCodeRequired: row.qr_code_required ? String(row.qr_code_required) : void 0,
     quizQuestions: row.quiz_questions_json ? JSON.parse(String(row.quiz_questions_json)) : void 0,
     timerMinutes: row.timer_minutes !== null && row.timer_minutes !== void 0 ? Number(row.timer_minutes) : null,
+    timerEnabled: row.timer_enabled === void 0 || row.timer_enabled === null ? true : Boolean(row.timer_enabled),
     sequenceOrder: row.sequence_order !== null && row.sequence_order !== void 0 ? Number(row.sequence_order) : void 0,
     trackId: row.track_id ? String(row.track_id) : null,
     relativeWeight: row.relative_weight !== null && row.relative_weight !== void 0 ? Number(row.relative_weight) : 10,
@@ -2819,7 +2852,26 @@ function mapMissionRow(row) {
     requiredEvidenceCount: row.required_evidence_count !== null && row.required_evidence_count !== void 0 ? Math.max(1, Number(row.required_evidence_count)) : 1,
     maxVideoSeconds: row.max_video_seconds !== null && row.max_video_seconds !== void 0 ? Number(row.max_video_seconds) : null,
     allowSharedEvidence: Boolean(row.allow_shared_evidence),
-    externalLink: row.external_link ? String(row.external_link) : void 0
+    externalLink: row.external_link ? String(row.external_link) : void 0,
+    availableFrom: row.available_from ? String(row.available_from) : null
+  };
+}
+function isMissionBeforeAvailableFrom(availableFrom, nowMs = Date.now()) {
+  if (availableFrom === null || availableFrom === void 0) {
+    return { blocked: false, availableFromIso: null, availableFromMs: null };
+  }
+  const trimmed = String(availableFrom).trim();
+  if (!trimmed) {
+    return { blocked: false, availableFromIso: null, availableFromMs: null };
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) {
+    return { blocked: false, availableFromIso: trimmed, availableFromMs: null };
+  }
+  return {
+    blocked: nowMs < parsedMs,
+    availableFromIso: trimmed,
+    availableFromMs: parsedMs
   };
 }
 function mapQRCodeRow(row) {
@@ -3367,14 +3419,10 @@ function getAdminMetricsFromDb(targetDb = db, nowMs = Date.now()) {
 function resolveClientIp(req) {
   const trustProxy = process.env.TRUST_PROXY === "true" || process.env.TRUST_PROXY === "1";
   if (trustProxy) {
-    const xff = req.headers["x-forwarded-for"];
-    const raw = Array.isArray(xff) ? xff[0] : xff;
-    if (typeof raw === "string" && raw.trim().length > 0) {
-      const firstIp = raw.split(",")[0].trim();
-      if (firstIp) return firstIp;
-    }
+    const expressIp = typeof req.ip === "string" ? req.ip.trim() : "";
+    if (expressIp) return expressIp;
   }
-  return req.socket?.remoteAddress || req.ip || "unknown";
+  return req.socket?.remoteAddress || "unknown";
 }
 function createInMemoryRateLimiter(options) {
   const buckets = /* @__PURE__ */ new Map();
@@ -3677,6 +3725,8 @@ function getParticipantMissionsFromDb(participant) {
       computedStatus = "Conclu\xEDda";
     } else if (seq > 1 && !completedTrackSeqs.has(`${trackKey}:${seq - 1}`)) {
       computedStatus = "Bloqueada";
+    } else if (isMissionBeforeAvailableFrom(mRow.available_from).blocked) {
+      computedStatus = "Bloqueada";
     } else {
       const pmStatus = pm ? String(pm.status) : "Dispon\xEDvel";
       if (pmStatus === "Aguardando valida\xE7\xE3o") {
@@ -3687,19 +3737,25 @@ function getParticipantMissionsFromDb(participant) {
         computedStatus = "Dispon\xEDvel";
       }
     }
-    const durationSeconds = pm?.duration_seconds ? Number(pm.duration_seconds) : getMissionConfiguredDurationSeconds(m.id);
-    const startedAtMs = pm?.started_at_ms ? Number(pm.started_at_ms) : null;
+    const isTimerEnabled = m.timerEnabled !== false;
+    const durationSeconds = !isTimerEnabled ? 0 : pm?.duration_seconds ? Number(pm.duration_seconds) : getMissionConfiguredDurationSeconds(m.id);
+    const startedAtMs = isTimerEnabled && pm?.started_at_ms ? Number(pm.started_at_ms) : null;
     const submittedAtMs = pm?.submitted_at_ms ? Number(pm.submitted_at_ms) : null;
-    const targetEndAtMs = pm?.target_end_at_ms ? Number(pm.target_end_at_ms) : startedAtMs ? startedAtMs + durationSeconds * 1e3 : null;
+    const targetEndAtMs = !isTimerEnabled ? null : pm?.target_end_at_ms ? Number(pm.target_end_at_ms) : startedAtMs ? startedAtMs + durationSeconds * 1e3 : null;
     const completedAtMs = pm?.completed_at_ms ? Number(pm.completed_at_ms) : null;
-    const speedBonusAwarded = Number(pm?.speed_bonus_awarded || 0);
+    const speedBonusAwarded = isTimerEnabled ? Number(pm?.speed_bonus_awarded || 0) : 0;
     const rawMaxBonus = Number(mRow.max_speed_bonus);
-    const missionMaxBonus = Number.isInteger(rawMaxBonus) && rawMaxBonus >= 0 ? rawMaxBonus : 0;
+    const missionMaxBonus = isTimerEnabled && Number.isInteger(rawMaxBonus) && rawMaxBonus >= 0 ? rawMaxBonus : 0;
     let elapsedSeconds = 0;
     let remainingSeconds = durationSeconds;
     let isExpired = false;
     let potentialSpeedBonus = missionMaxBonus;
-    if (isCompleted) {
+    if (!isTimerEnabled) {
+      elapsedSeconds = 0;
+      remainingSeconds = 0;
+      isExpired = false;
+      potentialSpeedBonus = 0;
+    } else if (isCompleted) {
       if (startedAtMs && (submittedAtMs || completedAtMs)) {
         const refEndMs = submittedAtMs ?? completedAtMs;
         elapsedSeconds = Math.max(0, Math.round((refEndMs - startedAtMs) / 1e3));
@@ -3906,12 +3962,13 @@ function completeSequentialMissionInSql(params) {
     const missionUnlockPoints = Number(rawUnlock);
     const missionCompletionPoints = Number(rawCompletion);
     const missionMaxSpeedBonus = Number(rawBonus);
-    const startedAtMs = pmRow?.started_at_ms ? Number(pmRow.started_at_ms) : null;
+    const missionTimerEnabled = missionRow.timer_enabled === void 0 || missionRow.timer_enabled === null ? true : Boolean(missionRow.timer_enabled);
+    const startedAtMs = missionTimerEnabled && pmRow?.started_at_ms ? Number(pmRow.started_at_ms) : null;
     const submittedAtMs = pmRow?.submitted_at_ms ? Number(pmRow.submitted_at_ms) : null;
-    const durationSeconds = pmRow?.duration_seconds ? Number(pmRow.duration_seconds) : getMissionConfiguredDurationSeconds(mission.id);
+    const durationSeconds = !missionTimerEnabled ? 0 : pmRow?.duration_seconds ? Number(pmRow.duration_seconds) : getMissionConfiguredDurationSeconds(mission.id);
     let elapsedSeconds = 0;
     let speedBonus = 0;
-    if (startedAtMs) {
+    if (missionTimerEnabled && startedAtMs && missionMaxSpeedBonus > 0) {
       const effectiveEndMs = submittedAtMs ?? nowMs;
       elapsedSeconds = Math.max(0, Math.round((effectiveEndMs - startedAtMs) / 1e3));
       const remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
@@ -4612,7 +4669,7 @@ function normalizeAndValidateBrazilianPhone(raw) {
   return { ok: true, normalized: digits };
 }
 function registerParticipantInDb(targetDb, payload, hooks) {
-  const { name, email, phone, password, role } = payload;
+  const { name, email, phone, password, role, privacyNoticeAccepted, privacyNoticeVersion } = payload;
   if (role && String(role).toUpperCase() === "ADMIN") {
     return {
       ok: false,
@@ -4621,6 +4678,15 @@ function registerParticipantInDb(targetDb, payload, hooks) {
       error: "Opera\xE7\xE3o bloqueada (HTTP 403): n\xE3o \xE9 permitido atribuir papel ADMIN pelo cadastro de participantes."
     };
   }
+  const privacyCheck = validatePrivacyNoticeAcceptance({
+    privacyNoticeAccepted,
+    privacyNoticeVersion
+  });
+  if (!privacyCheck.ok) {
+    return privacyCheck;
+  }
+  const effectivePrivacyVersion = privacyCheck.version;
+  const privacyNoticeAcceptedAt = privacyCheck.acceptedAt;
   const phoneCheck = normalizeAndValidateBrazilianPhone(phone);
   if (!phoneCheck.ok) {
     return {
@@ -4662,9 +4728,21 @@ function registerParticipantInDb(targetDb, payload, hooks) {
           id, name, nickname, email, phone, password_hash, role, avatar, points, ranking_position,
           completed_missions_count, visited_startups_json,
           registered_at, status, show_nickname_in_public_ranking,
-          allow_activity_notifications, share_startup_interests, is_current_session
-        ) VALUES (?, ?, ?, ?, ?, ?, 'PARTICIPANT', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 1)
-      `).run(newId, cleanName, nickname, cleanEmail, normalizedPhone, passwordHash, initials || "PS", nowStr);
+          allow_activity_notifications, share_startup_interests, is_current_session,
+          privacy_notice_accepted, privacy_notice_accepted_at, privacy_notice_version
+        ) VALUES (?, ?, ?, ?, ?, ?, 'PARTICIPANT', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 1, 1, ?, ?)
+      `).run(
+      newId,
+      cleanName,
+      nickname,
+      cleanEmail,
+      normalizedPhone,
+      passwordHash,
+      initials || "PS",
+      nowStr,
+      privacyNoticeAcceptedAt,
+      effectivePrivacyVersion
+    );
     if (hooks?.onAfterInsert) {
       hooks.onAfterInsert(newId);
     }
@@ -5254,6 +5332,8 @@ app.post("/api/missions", requireAdmin, (req, res) => {
     ];
     const evidenceType = requiresEvidence ? validEvTypes.includes(rawEvidenceType) ? rawEvidenceType : "photo" : null;
     const newId = `ms-${Date.now()}`;
+    const timerEnabledVal = p.timerEnabled === false ? 0 : 1;
+    const availableFromVal = p.availableFrom && String(p.availableFrom).trim() ? String(p.availableFrom).trim() : null;
     db.prepare(`
       INSERT INTO missions (
         id, title, description, startup_id, startup_name, category,
@@ -5262,8 +5342,8 @@ app.post("/api/missions", requireAdmin, (req, res) => {
         sequence_order, track_id, relative_weight, timer_minutes,
         unlock_points, completion_points, max_speed_bonus,
         requires_evidence, evidence_type, max_video_seconds,
-        allow_shared_evidence, external_link
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        allow_shared_evidence, external_link, available_from, timer_enabled
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       newId,
       p.title,
@@ -5290,7 +5370,9 @@ app.post("/api/missions", requireAdmin, (req, res) => {
       evidenceType,
       parsedMaxVideoSeconds,
       allowSharedEvidence,
-      externalLink
+      externalLink,
+      availableFromVal,
+      timerEnabledVal
     );
     if (isOfficial && p.active !== false) {
       compactCircuitSequencesInDb(db);
@@ -5500,13 +5582,16 @@ app.put("/api/missions/:id", requireAdmin, (req, res) => {
     const nextRequiresEvidence = u.requiresEvidence !== void 0 ? Boolean(u.requiresEvidence) ? 1 : 0 : current.requiresEvidence ? 1 : 0;
     const rawNextEvType = String(u.evidenceType ?? current.evidenceType ?? "").toLowerCase();
     const nextEvidenceType = nextRequiresEvidence ? validEvTypes.includes(rawNextEvType) ? rawNextEvType : "photo" : null;
+    const nextAvailableFrom = u.availableFrom !== void 0 ? u.availableFrom && String(u.availableFrom).trim() ? String(u.availableFrom).trim() : null : current.availableFrom ?? null;
+    const nextTimerEnabled = u.timerEnabled !== void 0 ? u.timerEnabled === false ? 0 : 1 : current.timerEnabled === false ? 0 : 1;
     db.prepare(`
       UPDATE missions
       SET title = ?, description = ?, startup_id = ?, startup_name = ?,
           category = ?, points = ?, estimated_time = ?, status = ?,
           period = ?, completion_criteria = ?, active = ?,
           sequence_order = ?, track_id = ?, relative_weight = ?, timer_minutes = ?,
-          requires_evidence = ?, evidence_type = ?, max_video_seconds = ?
+          requires_evidence = ?, evidence_type = ?, max_video_seconds = ?, available_from = ?,
+          timer_enabled = ?
       WHERE id = ?
     `).run(
       u.title ?? current.title,
@@ -5527,6 +5612,8 @@ app.put("/api/missions/:id", requireAdmin, (req, res) => {
       nextRequiresEvidence,
       nextEvidenceType,
       parsedMaxVideoSeconds,
+      nextAvailableFrom,
+      nextTimerEnabled,
       id
     );
     const hasOfficial = db.prepare(
@@ -5597,6 +5684,35 @@ function startMissionForParticipant(participantId, missionId) {
       }
     }
     const nowMs = Date.now();
+    const availabilityCheck = isMissionBeforeAvailableFrom(missionRow.available_from, nowMs);
+    if (availabilityCheck.blocked) {
+      db.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 403,
+        errorCode: "MISSION_NOT_AVAILABLE_YET",
+        error: `Esta miss\xE3o estar\xE1 dispon\xEDvel somente a partir do hor\xE1rio autorizado (${availabilityCheck.availableFromIso}).`
+      };
+    }
+    const isTimerEnabled = missionRow.timer_enabled === void 0 || missionRow.timer_enabled === null ? true : Boolean(missionRow.timer_enabled);
+    if (!isTimerEnabled) {
+      db.exec("COMMIT;");
+      return {
+        ok: true,
+        mission: {
+          missionId,
+          status: "Dispon\xEDvel",
+          startedAtMs: null,
+          durationSeconds: 0,
+          targetEndAtMs: null,
+          elapsedSeconds: 0,
+          remainingSeconds: 0,
+          isExpired: false,
+          potentialSpeedBonus: 0,
+          serverTimeMs: nowMs
+        }
+      };
+    }
     const otherActivePm = db.prepare(`
         SELECT pm.mission_id, pm.target_end_at_ms, m.title
         FROM participant_missions pm
@@ -5837,7 +5953,20 @@ app.post("/api/missions/:id/complete", requireParticipant, (req, res) => {
     });
     return;
   }
-  const missionCheck = db.prepare("SELECT id, title, requires_evidence FROM missions WHERE id = ? LIMIT 1").get(id);
+  const missionCheck = db.prepare("SELECT id, title, requires_evidence, available_from FROM missions WHERE id = ? LIMIT 1").get(id);
+  if (missionCheck) {
+    const availCheck = isMissionBeforeAvailableFrom(missionCheck.available_from);
+    if (availCheck.blocked) {
+      res.status(403).json({
+        success: false,
+        status: "MISSION_NOT_AVAILABLE_YET",
+        code: "MISSION_NOT_AVAILABLE_YET",
+        availableFrom: availCheck.availableFromIso,
+        error: `A miss\xE3o "${missionCheck.title}" s\xF3 ser\xE1 liberada no hor\xE1rio autorizado do evento.`
+      });
+      return;
+    }
+  }
   if (missionCheck && Boolean(missionCheck.requires_evidence)) {
     res.status(400).json({
       success: false,
@@ -5966,6 +6095,15 @@ function submitEvidenceUploadInDb(targetDb, params) {
       httpStatus: 404,
       code: "MISSION_NOT_FOUND",
       error: "Miss\xE3o n\xE3o encontrada ou inativa."
+    };
+  }
+  const uploadAvailCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+  if (uploadAvailCheck.blocked) {
+    return {
+      ok: false,
+      httpStatus: 403,
+      code: "MISSION_NOT_AVAILABLE_YET",
+      error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${uploadAvailCheck.availableFromIso}).`
     };
   }
   if (!Boolean(missionRow.requires_evidence)) {
@@ -6377,6 +6515,15 @@ function submitEvidenceBatchInDb(targetDb, params) {
       httpStatus: 404,
       code: "MISSION_NOT_FOUND",
       error: "Miss\xE3o n\xE3o encontrada ou inativa."
+    };
+  }
+  const uploadAvailCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+  if (uploadAvailCheck.blocked) {
+    return {
+      ok: false,
+      httpStatus: 403,
+      code: "MISSION_NOT_AVAILABLE_YET",
+      error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${uploadAvailCheck.availableFromIso}).`
     };
   }
   if (!Boolean(missionRow.requires_evidence)) {
@@ -7107,6 +7254,15 @@ app.post("/api/validations", (req, res) => {
   const missionRow = db.prepare("SELECT * FROM missions WHERE id = ? AND active = 1 LIMIT 1").get(missionId);
   if (!missionRow) {
     res.status(404).json({ error: "Miss\xE3o n\xE3o encontrada ou inativa." });
+    return;
+  }
+  const valAvailCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+  if (valAvailCheck.blocked) {
+    res.status(403).json({
+      error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${valAvailCheck.availableFromIso}).`,
+      code: "MISSION_NOT_AVAILABLE_YET",
+      availableFrom: valAvailCheck.availableFromIso
+    });
     return;
   }
   const evType = String(missionRow.evidence_type || "").toLowerCase();

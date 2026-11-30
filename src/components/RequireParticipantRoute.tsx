@@ -1,11 +1,13 @@
 import React from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAppStore } from '../hooks/useAppStore';
+import { resolveEventIdentity } from '../utils/eventBranding';
 
 export const RequireParticipantRoute: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
-  const { authState, isCheckingAuth } = useAppStore();
+  const { authState, isCheckingAuth, eventSettings, startups } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
   const location = useLocation();
 
   if (isCheckingAuth) {
@@ -16,7 +18,7 @@ export const RequireParticipantRoute: React.FC<{ children: React.ReactNode }> = 
             Verificando Sessão...
           </p>
           <p className="text-xs text-tutu-light/75">
-            Carregando seu passaporte no Desafio Global Summit 2026.
+            Carregando seu passaporte no {identity.eventName}.
           </p>
         </div>
       </div>

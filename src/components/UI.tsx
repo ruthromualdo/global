@@ -22,34 +22,34 @@ export const ToastContainer: React.FC = () => {
       {toasts.map((toast) => (
         <div
           key={toast.id}
-          className={`pointer-events-auto rounded-2xl p-3.5 sm:p-4 border shadow-xl transition-all flex items-start gap-3 ${
+          className={`pointer-events-auto rounded-2xl p-3.5 sm:p-4 border shadow-lg transition-all flex items-start gap-3 ${
             toast.type === 'success'
-              ? 'bg-[#10271D] border-[#C8FFD2] text-[#FFFFFF]'
+              ? 'bg-white border-tutu-blue text-tutu-light'
               : toast.type === 'error'
-              ? 'bg-[#10271D] border-[#397B55] text-[#FFFFFF]'
-              : 'bg-[#10271D] border-[#397B55]/60 text-[#FFFFFF]'
+              ? 'bg-white border-red-400 text-tutu-light'
+              : 'bg-white border-tutu-lime/50 text-tutu-light'
           }`}
         >
           {toast.type === 'success' && (
-            <CheckCircle2 className="w-5 h-5 text-[#C8FFD2] shrink-0 mt-0.5" />
+            <CheckCircle2 className="w-5 h-5 text-tutu-blue shrink-0 mt-0.5" />
           )}
           {toast.type === 'error' && (
-            <AlertCircle className="w-5 h-5 text-[#C8FFD2] shrink-0 mt-0.5" />
+            <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
           )}
           {toast.type === 'info' && (
-            <Info className="w-5 h-5 text-[#C8FFD2] shrink-0 mt-0.5" />
+            <Info className="w-5 h-5 text-tutu-lime shrink-0 mt-0.5" />
           )}
           <div className="flex-1 min-w-0">
-            <p className="font-display font-bold text-sm text-[#FFFFFF] break-words">
+            <p className="font-display font-bold text-sm sm:text-base text-tutu-light break-words">
               {toast.title}
             </p>
-            <p className="text-xs text-[#D0DED4] mt-0.5 leading-relaxed break-words">
+            <p className="text-sm text-tutu-muted mt-0.5 leading-relaxed break-words">
               {toast.message}
             </p>
           </div>
           <button
             onClick={() => dismissToast(toast.id)}
-            className="text-[#D0DED4] hover:text-[#FFFFFF] p-1.5 -mr-1 -mt-1 rounded-lg shrink-0 transition-colors"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center text-tutu-muted hover:text-tutu-light -mr-2 -mt-2 rounded-xl shrink-0 transition-colors"
             aria-label="Fechar aviso"
           >
             <X className="w-4 h-4" />
@@ -62,11 +62,11 @@ export const ToastContainer: React.FC = () => {
 
 export const MissionStatusBadge: React.FC<{ status: MissionStatus }> = ({ status }) => {
   const styles: Record<MissionStatus, string> = {
-    Concluída: 'bg-[#C8FFD2] text-[#071812] font-semibold shadow-sm',
-    Disponível: 'bg-[#10271D] text-[#C8FFD2] border border-[#397B55] font-semibold',
-    'Em andamento': 'bg-[#163527] text-[#DDF8E4] border border-[#C8FFD2]/50 font-semibold',
-    'Aguardando validação': 'bg-[#10271D] text-[#D0DED4] border border-[#397B55]/50',
-    Bloqueada: 'bg-[#071812] text-[#D0DED4]/60 border border-[#397B55]/20',
+    Concluída: 'bg-[#E6F7EF] text-[#1D7A52] border border-[#B5E5CF] font-semibold',
+    Disponível: 'bg-[#ECEBFE] text-[#5B4FE0] border border-[#D2CEFA] font-semibold',
+    'Em andamento': 'bg-[#7266E8] text-white font-semibold shadow-sm',
+    'Aguardando validação': 'bg-[#F5EBFB] text-[#8A3FB8] border border-[#E2C6F5] font-medium',
+    Bloqueada: 'bg-[#F0F1F8] text-[#7D7C9A] border border-[#E1E3F0]',
   };
 
   return (
@@ -80,7 +80,7 @@ export const MissionStatusBadge: React.FC<{ status: MissionStatus }> = ({ status
 
 export const CategoryPill: React.FC<{ category: MissionCategory }> = ({ category }) => {
   return (
-    <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg text-xs font-medium bg-[#10271D] text-[#D0DED4] border border-[#397B55]/40 whitespace-nowrap">
+    <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg text-xs font-medium bg-[#ECEEFB] text-[#534B9E] border border-[#DADDF5] whitespace-nowrap">
       {category}
     </span>
   );
@@ -103,14 +103,14 @@ export const SimulatedQRMatrix: React.FC<{ code: string; size?: number }> = ({
   return (
     <div
       style={{ width: size, height: size, maxWidth: '100%' }}
-      className="bg-[#FFFFFF] p-3 rounded-2xl border border-[#397B55] inline-flex flex-col justify-between shrink-0 aspect-square shadow-sm"
+      className="bg-[#FFFFFF] p-3 rounded-2xl border border-[#D9DCF0] inline-flex flex-col justify-between shrink-0 aspect-square shadow-sm"
       title={`Representação demonstrativa QR: ${code}`}
     >
       <div className="grid grid-cols-7 gap-1 w-full h-full">
         {cells.map((filled, idx) => (
           <div
             key={idx}
-            className={`rounded-[2px] ${filled ? 'bg-[#071812]' : 'bg-transparent'}`}
+            className={`rounded-[2px] ${filled ? 'bg-[#1E1B3A]' : 'bg-transparent'}`}
           />
         ))}
       </div>

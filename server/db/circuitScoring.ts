@@ -84,18 +84,41 @@ export function allocateByRelativeWeights(total: number, weights: number[]): num
   return result;
 }
 
+export interface WeightedCircuitOptions {
+  /** Quando false, desativa bônus de velocidade (maxSpeedBonus = 0) e distribui 100% entre desbloqueio e conclusão */
+  enableSpeedBonus?: boolean;
+  totalPoints?: number;
+  totalUnlockPoints?: number;
+}
+
 /**
- * Função pura que calcula a partição exata dos 1.000 pontos entre missões oficiais
- * considerando pesos relativos. Soma final garantidamente igual a 1.000 pontos.
+ * Função pura que calcula a partição exata dos pontos do circuito (padrão: 1.000) entre missões oficiais
+ * considerando pesos relativos. Preserva o comportamento padrão com bônus de velocidade (80/720/200)
+ * e suporta eventos sem bônus de velocidade (`enableSpeedBonus: false`, ex.: 80/920/0).
  */
-export function distributeWeightedCircuitPoints(weights: number[]): MissionPointsDistribution[] {
+export function distributeWeightedCircuitPoints(
+  weights: number[],
+  options: WeightedCircuitOptions = {}
+): MissionPointsDistribution[] {
   if (!Array.isArray(weights) || weights.length < 1) {
     throw new Error('A quantidade de missões deve ser um número inteiro maior ou igual a 1.');
   }
 
-  const unlockAlloc = allocateByRelativeWeights(TOTAL_UNLOCK_POINTS, weights);
-  const completionAlloc = allocateByRelativeWeights(TOTAL_COMPLETION_POINTS, weights);
-  const speedBonusAlloc = allocateByRelativeWeights(TOTAL_SPEED_BONUS_POINTS, weights);
+  const totalPoints = options.totalPoints ?? TOTAL_CIRCUIT_POINTS;
+  const enableSpeedBonus = options.enableSpeedBonus ?? true;
+  const totalUnlock = options.totalUnlockPoints ?? TOTAL_UNLOCK_POINTS;
+  const totalSpeed = enableSpeedBonus ? TOTAL_SPEED_BONUS_POINTS : 0;
+  const totalCompletion = totalPoints - totalUnlock - totalSpeed;
+
+  if (totalCompletion < 0) {
+    throw new Error('Distribuição de pontos inválida: totalCompletion negativo.');
+  }
+
+  const unlockAlloc = allocateByRelativeWeights(totalUnlock, weights);
+  const completionAlloc = allocateByRelativeWeights(totalCompletion, weights);
+  const speedBonusAlloc = enableSpeedBonus
+    ? allocateByRelativeWeights(totalSpeed, weights)
+    : weights.map(() => 0);
 
   const result: MissionPointsDistribution[] = [];
   for (let i = 0; i < weights.length; i++) {

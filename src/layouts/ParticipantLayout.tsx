@@ -11,14 +11,20 @@ import {
 } from 'lucide-react';
 import { TutuBrandMark } from '../assets/logos';
 import { useAppStore } from '../hooks/useAppStore';
+import { resolveEventIdentity } from '../utils/eventBranding';
 
 export const ParticipantLayout: React.FC = () => {
-  const { participant, isAdminAuthenticated } = useAppStore();
+  const { participant, isAdminAuthenticated, eventSettings, startups } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
+  const organizationTabLabel = identity.isSingleOrganization
+    ? identity.organizationName
+    : 'Startups';
+  const mobileOrganizationTabLabel = identity.isSingleOrganization ? 'Sobre' : 'Startups';
 
   const desktopLinks = [
     { to: '/app/dashboard', label: 'Início', icon: Home },
     { to: '/app/missoes', label: 'Missões', icon: Compass },
-    { to: '/app/startups', label: 'Startups', icon: Building2 },
+    { to: '/app/startups', label: organizationTabLabel, icon: Building2 },
     { to: '/app/ranking', label: 'Ranking', icon: Trophy },
     { to: '/app/perfil', label: 'Perfil', icon: User },
   ];
@@ -26,6 +32,7 @@ export const ParticipantLayout: React.FC = () => {
   const mobileBottomLinks = [
     { to: '/app/dashboard', label: 'Início', icon: Home },
     { to: '/app/missoes', label: 'Missões', icon: Compass },
+    { to: '/app/startups', label: mobileOrganizationTabLabel, icon: Building2 },
     { to: '/app/ranking', label: 'Ranking', icon: Trophy },
     { to: '/app/perfil', label: 'Perfil', icon: User },
   ];
@@ -92,7 +99,7 @@ export const ParticipantLayout: React.FC = () => {
 
             <Link
               to="/app/perfil"
-              className="w-10 h-10 rounded-xl bg-tutu-blue text-tutu-light font-display font-bold text-xs flex items-center justify-center border border-tutu-light/20 shrink-0"
+              className="min-w-[44px] min-h-[44px] w-11 h-11 rounded-xl bg-tutu-lime text-white font-display font-bold text-sm flex items-center justify-center shadow-sm shrink-0"
               title={participant.name}
               aria-label={`Perfil de ${participant.name}`}
             >
@@ -101,33 +108,18 @@ export const ParticipantLayout: React.FC = () => {
           </div>
         </div>
 
-        {/* Sub-bar on mobile/tablet for Startups & Admin access (only if ADMIN) */}
-        <div className="lg:hidden border-t border-tutu-secondary/30 px-3 sm:px-4 py-2 flex items-center justify-between gap-2 overflow-x-auto text-xs">
-          <div className="flex items-center gap-2">
-            <NavLink
-              to="/app/startups"
-              className={({ isActive }) =>
-                `px-3 py-2 rounded-xl font-medium whitespace-nowrap inline-flex items-center gap-1.5 ${
-                  isActive
-                    ? 'bg-tutu-blue text-tutu-light font-semibold'
-                    : 'bg-tutu-secondary/25 text-tutu-light/85'
-                }`
-              }
-            >
-              <Building2 className="w-3.5 h-3.5 text-tutu-lime" />
-              <span>Startups Expositoras</span>
-            </NavLink>
-          </div>
-          {isAdminAuthenticated && (
+        {/* Atalho de Painel Admin no mobile (exibido somente para contas ADMIN) */}
+        {isAdminAuthenticated && (
+          <div className="lg:hidden border-t border-tutu-secondary/30 px-3 sm:px-4 py-1.5 flex items-center justify-end text-xs">
             <Link
               to="/admin/dashboard"
-              className="px-3 py-2 rounded-xl bg-tutu-secondary/30 border border-tutu-lime/30 text-tutu-lime font-semibold whitespace-nowrap flex items-center gap-1.5"
+              className="px-3 py-1.5 rounded-xl bg-tutu-secondary/30 border border-tutu-lime/30 text-tutu-lime font-semibold whitespace-nowrap flex items-center gap-1.5"
             >
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>Painel Admin</span>
             </Link>
-          )}
-        </div>
+          </div>
+        )}
       </header>
 
       {/* Main Content */}
@@ -140,7 +132,7 @@ export const ParticipantLayout: React.FC = () => {
         aria-label="Navegação móvel do participante"
         className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-tutu-dark/95 backdrop-blur-lg border-t border-tutu-secondary/60 px-1.5 sm:px-3 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
       >
-        <div className="max-w-md mx-auto grid grid-cols-4 items-end gap-1">
+        <div className="max-w-lg mx-auto grid grid-cols-5 items-center gap-1">
           {mobileBottomLinks.map((item) => {
             const Icon = item.icon;
 
@@ -149,13 +141,15 @@ export const ParticipantLayout: React.FC = () => {
                 key={item.to}
                 to={item.to}
                 className={({ isActive }) =>
-                  `min-h-[48px] flex flex-col items-center justify-center py-1.5 px-1 rounded-xl transition-colors ${
-                    isActive ? 'text-tutu-lime font-semibold' : 'text-tutu-light/70'
+                  `min-h-[56px] flex flex-col items-center justify-center py-1.5 px-1 rounded-xl transition-colors ${
+                    isActive
+                      ? 'bg-tutu-lime/15 text-tutu-highlight font-bold'
+                      : 'text-tutu-muted hover:text-tutu-light'
                   }`
                 }
               >
                 <Icon className="w-5 h-5 shrink-0" />
-                <span className="text-[10px] sm:text-[11px] mt-1 truncate max-w-full">
+                <span className="text-xs mt-1 leading-tight whitespace-nowrap">
                   {item.label}
                 </span>
               </NavLink>

@@ -13,20 +13,19 @@ interface RateLimitBucket {
 }
 
 /**
- * Resolve o IP efetivo do cliente sem confiar cegamente em X-Forwarded-For.
- * Somente utiliza X-Forwarded-For quando TRUST_PROXY estiver explicitamente habilitado ('true' ou '1').
+ * Resolve o IP efetivo do cliente sem confiar cegamente em cabeçalhos encaminhados.
+ * - Quando TRUST_PROXY está habilitado ('true' ou '1'), utiliza exclusivamente `req.ip`
+ *   resolvido pelo Express (respeitando `app.set('trust proxy', 1)`), impedindo spoofing
+ *   do primeiro endereço de X-Forwarded-For.
+ * - Quando TRUST_PROXY está desativado, ignora cabeçalhos encaminhados e usa `req.socket.remoteAddress`.
  */
 export function resolveClientIp(req: Request): string {
   const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1';
   if (trustProxy) {
-    const xff = req.headers['x-forwarded-for'];
-    const raw = Array.isArray(xff) ? xff[0] : xff;
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      const firstIp = raw.split(',')[0].trim();
-      if (firstIp) return firstIp;
-    }
+    const expressIp = typeof req.ip === 'string' ? req.ip.trim() : '';
+    if (expressIp) return expressIp;
   }
-  return req.socket?.remoteAddress || req.ip || 'unknown';
+  return req.socket?.remoteAddress || 'unknown';
 }
 
 /**

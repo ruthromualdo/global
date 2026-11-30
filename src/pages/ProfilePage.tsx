@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   CheckCircle2,
@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useAppStore } from '../hooks/useAppStore';
+import { resolveEventIdentity } from '../utils/eventBranding';
 import { MissionStatusBadge } from '../components/UI';
 import {
   formatBrazilianPhone,
@@ -29,8 +30,16 @@ import {
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export const ProfilePage: React.FC = () => {
-  const { participant, missions, updateProfile, updateImagePublicityConsent, logoutSession } =
-    useAppStore();
+  const {
+    participant,
+    missions,
+    startups,
+    eventSettings,
+    updateProfile,
+    updateImagePublicityConsent,
+    logoutSession,
+  } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
   const navigate = useNavigate();
   const [isUpdatingConsent, setIsUpdatingConsent] = useState(false);
 
@@ -162,33 +171,33 @@ export const ProfilePage: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 sm:space-y-8">
+    <div className="space-y-5 sm:space-y-7">
       {/* 1. Cabeçalho do Perfil */}
-      <div className="tutu-card p-5 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-5 sm:gap-6 border-2 border-tutu-blue">
+      <div className="tutu-card p-5 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5 border-2 border-[#D2CEFA]">
         <div className="flex items-center gap-4 sm:gap-5 min-w-0">
           <div
-            className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-tutu-lime text-tutu-dark font-display font-bold text-2xl sm:text-3xl flex items-center justify-center shrink-0 shadow-md ring-2 ring-tutu-lime/30"
+            className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-tutu-lime text-white font-display font-bold text-2xl sm:text-3xl flex items-center justify-center shrink-0 shadow-md ring-2 ring-tutu-lime/30"
             aria-hidden="true"
           >
             {initials}
           </div>
           <div className="space-y-1 min-w-0">
-            <span className="inline-block px-2.5 py-0.5 rounded-full bg-tutu-secondary/50 text-tutu-lime text-[11px] font-bold truncate max-w-full">
-              Participante • Desafio Global Summit 2026
+            <span className="inline-block px-3 py-0.5 rounded-full bg-tutu-secondary text-tutu-highlight text-xs font-bold truncate max-w-full">
+              Participante • {identity.eventName}
             </span>
-            <h1 className="font-display font-bold text-2xl sm:text-3xl text-tutu-light break-words">
+            <h1 className="font-display font-bold heading-fluid-lg text-tutu-light break-words">
               {participant.name}
             </h1>
-            <p className="text-xs text-tutu-light/70 break-words">
+            <p className="text-sm text-tutu-muted break-words">
               Cadastrado em {participant.registeredAt}
             </p>
           </div>
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
-          <div className="p-3 sm:px-4 sm:py-2.5 rounded-2xl bg-tutu-dark/80 border border-tutu-lime/40 flex sm:block items-center justify-between sm:text-right">
-            <span className="text-[11px] text-tutu-light/70 block">Saldo Total</span>
-            <span className="font-display font-bold text-lg sm:text-2xl text-tutu-lime flex items-center gap-1">
+          <div className="p-3.5 sm:px-4 sm:py-2.5 rounded-2xl bg-tutu-dark border border-[#E4E6F5] flex sm:block items-center justify-between sm:text-right">
+            <span className="text-xs font-semibold text-tutu-muted block">Saldo Total</span>
+            <span className="font-display font-bold text-lg sm:text-2xl text-tutu-highlight flex items-center gap-1">
               <Zap className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
               {formatPoints(participant.points)}
             </span>
@@ -197,7 +206,7 @@ export const ProfilePage: React.FC = () => {
           <button
             type="button"
             onClick={openEditModal}
-            className="min-h-[44px] px-4 py-2.5 rounded-xl btn-tutu-lime text-xs font-bold inline-flex items-center justify-center gap-2 shrink-0"
+            className="min-h-[48px] px-5 py-2.5 rounded-xl btn-tutu-lime text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2 shrink-0"
           >
             <Pencil className="w-4 h-4 shrink-0" />
             <span>Editar perfil</span>
@@ -207,17 +216,17 @@ export const ProfilePage: React.FC = () => {
 
       {/* Aviso de conta desclassificada */}
       {participant.status === 'Desclassificado' && (
-        <div className="tutu-card p-5 border-2 border-red-400/60 bg-red-500/15 flex items-start gap-3 text-xs text-red-100">
-          <AlertCircle className="w-5 h-5 text-red-300 shrink-0 mt-0.5" />
+        <div className="p-5 alert-danger flex items-start gap-3 text-sm sm:text-base">
+          <AlertCircle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <strong className="text-red-200 block text-sm">
+            <strong className="block font-bold">
               Conta Desclassificada Administrativamente
             </strong>
             <p className="leading-relaxed">
               Esta conta foi desclassificada pela organização e está impedida de realizar novas ações competitivas ou pontuar nos rankings. Todo o histórico anterior permanece preservado.
             </p>
             {participant.disqualificationReason && (
-              <p className="text-red-200 font-medium pt-1">
+              <p className="font-semibold pt-1">
                 Justificativa registrada: {participant.disqualificationReason}
               </p>
             )}
@@ -235,17 +244,17 @@ export const ProfilePage: React.FC = () => {
           <button
             type="button"
             onClick={openEditModal}
-            className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-tutu-dark/80 hover:bg-tutu-secondary/30 text-tutu-lime border border-tutu-secondary/60 hover:border-tutu-lime/50 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+            className="min-h-[44px] px-4 py-2 rounded-xl btn-tutu-outline text-sm font-semibold inline-flex items-center gap-1.5"
           >
-            <Pencil className="w-3.5 h-3.5 shrink-0" />
+            <Pencil className="w-4 h-4 shrink-0" />
             <span>Editar dados</span>
           </button>
         </div>
 
         {!participant.phone && (
-          <div className="p-3.5 rounded-xl bg-tutu-secondary/25 border border-tutu-lime/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-            <div className="flex items-start gap-2.5 text-tutu-light/90">
-              <AlertCircle className="w-4 h-4 text-tutu-lime shrink-0 mt-0.5" />
+          <div className="p-4 alert-info flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-tutu-highlight shrink-0 mt-0.5" />
               <span>
                 <strong>Complete seu cadastro:</strong> informe seu telefone/WhatsApp para facilitar o contato durante o evento.
               </span>
@@ -253,7 +262,7 @@ export const ProfilePage: React.FC = () => {
             <button
               type="button"
               onClick={openEditModal}
-              className="min-h-[36px] px-3.5 py-1.5 rounded-xl btn-tutu-lime text-xs font-bold shrink-0"
+              className="min-h-[44px] px-4 py-2 rounded-xl btn-tutu-lime text-sm font-bold shrink-0"
             >
               Cadastrar telefone
             </button>
@@ -261,34 +270,34 @@ export const ProfilePage: React.FC = () => {
         )}
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          <div className="p-4 rounded-xl bg-tutu-dark/70 border border-tutu-secondary/40 space-y-1">
-            <span className="text-[11px] uppercase tracking-wider text-tutu-light/60 font-semibold flex items-center gap-1.5">
+          <div className="p-4 rounded-xl bg-tutu-dark border border-[#E4E6F5] space-y-1">
+            <span className="text-xs uppercase tracking-wider text-tutu-muted font-semibold flex items-center gap-1.5">
               <User className="w-3.5 h-3.5 text-tutu-lime shrink-0" />
               <span>Nome completo</span>
             </span>
-            <p className="text-sm font-semibold text-tutu-light break-words">
+            <p className="text-base font-semibold text-tutu-light break-words">
               {participant.name}
             </p>
           </div>
 
-          <div className="p-4 rounded-xl bg-tutu-dark/70 border border-tutu-secondary/40 space-y-1">
-            <span className="text-[11px] uppercase tracking-wider text-tutu-light/60 font-semibold flex items-center gap-1.5">
+          <div className="p-4 rounded-xl bg-tutu-dark border border-[#E4E6F5] space-y-1">
+            <span className="text-xs uppercase tracking-wider text-tutu-muted font-semibold flex items-center gap-1.5">
               <Mail className="w-3.5 h-3.5 text-tutu-lime shrink-0" />
               <span>E-mail cadastrado</span>
             </span>
-            <p className="text-sm font-semibold text-tutu-light break-all">
+            <p className="text-base font-semibold text-tutu-light break-all">
               {participant.email}
             </p>
           </div>
 
-          <div className="p-4 rounded-xl bg-tutu-dark/70 border border-tutu-secondary/40 space-y-1">
-            <span className="text-[11px] uppercase tracking-wider text-tutu-light/60 font-semibold flex items-center gap-1.5">
+          <div className="p-4 rounded-xl bg-tutu-dark border border-[#E4E6F5] space-y-1">
+            <span className="text-xs uppercase tracking-wider text-tutu-muted font-semibold flex items-center gap-1.5">
               <Phone className="w-3.5 h-3.5 text-tutu-lime shrink-0" />
               <span>Telefone / WhatsApp</span>
             </span>
             <p
-              className={`text-sm font-semibold break-words ${
-                participant.phone ? 'text-tutu-light' : 'text-tutu-light/55 italic'
+              className={`text-base font-semibold break-words ${
+                participant.phone ? 'text-tutu-light' : 'text-tutu-muted italic'
               }`}
             >
               {participant.phone ? formatBrazilianPhone(participant.phone) : 'Não cadastrado'}
@@ -298,20 +307,20 @@ export const ProfilePage: React.FC = () => {
       </div>
 
       {/* 3. Progresso Geral no Evento & 4. Histórico de Missões */}
-      <div className="space-y-6">
+      <div className="space-y-5">
         {/* Progresso no Evento */}
-        <div className="tutu-card p-5 sm:p-6 space-y-4">
+        <div className="tutu-card p-5 sm:p-6 space-y-3.5">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-tutu-lime">
+            <span className="text-sm font-bold uppercase tracking-wider text-tutu-highlight">
               Progresso Geral no Evento
             </span>
-            <span className="font-display font-bold text-xl text-tutu-lime">
+            <span className="font-display font-bold text-xl text-tutu-highlight">
               {eventProgress}%
             </span>
           </div>
-          <div className="w-full h-3 bg-tutu-dark rounded-full overflow-hidden p-0.5 border border-tutu-secondary/50">
+          <div className="w-full h-3 bg-tutu-secondary rounded-full overflow-hidden p-0.5 border border-[#E4E6F5]">
             <div
-              className="h-full bg-tutu-lime rounded-full"
+              className="h-full bg-gradient-to-r from-[#7266E8] to-[#986CE8] rounded-full"
               style={{ width: `${eventProgress}%` }}
             />
           </div>
@@ -324,30 +333,30 @@ export const ProfilePage: React.FC = () => {
               <History className="w-5 h-5 text-tutu-lime shrink-0" />
               <span>Histórico de Missões</span>
             </h2>
-            <span className="text-xs text-tutu-light/70">
+            <span className="text-sm font-semibold text-tutu-muted">
               {completedMissionsCount} concluídas
             </span>
           </div>
 
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             {missions.map((m) => (
               <div
                 key={m.id}
-                className="p-3.5 rounded-xl bg-tutu-dark/70 border border-tutu-secondary/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                className="p-4 rounded-xl bg-tutu-dark border border-[#E4E6F5] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
               >
                 <div className="min-w-0">
-                  <p className="text-xs font-bold text-tutu-light break-words flex items-center gap-1.5">
+                  <p className="text-sm sm:text-base font-bold text-tutu-light break-words flex items-center gap-1.5">
                     {m.status === 'Concluída' && (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-tutu-lime shrink-0" />
+                      <CheckCircle2 className="w-4 h-4 text-[#1D7A52] shrink-0" />
                     )}
                     <span>{m.title}</span>
                   </p>
-                  <p className="text-[11px] text-tutu-light/70 mt-0.5">
+                  <p className="text-sm text-tutu-muted mt-0.5">
                     {m.startupName} • {m.category}
                   </p>
                 </div>
-                <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0 pt-1.5 sm:pt-0 border-t sm:border-t-0 border-tutu-secondary/25">
-                  <span className="text-xs font-bold text-tutu-lime">+{m.points} pts</span>
+                <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-[#E4E6F5]">
+                  <span className="text-sm font-bold text-tutu-highlight">+{m.points} pts</span>
                   <MissionStatusBadge status={m.status} />
                 </div>
               </div>
@@ -356,34 +365,73 @@ export const ProfilePage: React.FC = () => {
         </div>
       </div>
 
+      {/* 4.4. Aviso de Privacidade (Ciência registrada no cadastro — visualmente separado da divulgação de imagem) */}
+      <div className="tutu-card p-5 sm:p-6 border-2 border-[#D2CEFA] bg-[#FAF9FF] space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-display font-bold text-base sm:text-lg text-tutu-light">
+                Aviso de Privacidade
+              </h2>
+              {participant.privacyNoticeAccepted && (
+                <span className="px-2.5 py-0.5 rounded-full bg-[#E6F7EF] text-[#1D7A52] border border-[#B5E5CF] text-xs font-semibold">
+                  Ciência registrada
+                </span>
+              )}
+              {participant.privacyNoticeVersion && (
+                <span className="px-2.5 py-0.5 rounded-md bg-white border border-[#D2CEFA] text-xs font-mono text-tutu-muted">
+                  Versão {participant.privacyNoticeVersion}
+                </span>
+              )}
+            </div>
+            <p className="text-sm sm:text-base text-tutu-muted leading-relaxed">
+              Consulte a qualquer momento o Aviso de Privacidade que explica como seus dados pessoais são tratados na plataforma.
+            </p>
+            {participant.privacyNoticeAccepted && participant.privacyNoticeAcceptedAt && (
+              <p className="text-sm font-medium text-tutu-highlight">
+                Ciência registrada em{' '}
+                {new Date(participant.privacyNoticeAcceptedAt).toLocaleString('pt-BR')}
+              </p>
+            )}
+          </div>
+
+          <Link
+            to="/privacidade"
+            className="min-h-[46px] px-4 py-2.5 rounded-xl btn-tutu-outline text-sm font-semibold inline-flex items-center justify-center shrink-0 self-start sm:self-center"
+          >
+            Ler Aviso de Privacidade
+          </Link>
+        </div>
+      </div>
+
       {/* 4.5. Privacidade & Autorização Opcional de Divulgação de Imagem (LGPD) */}
-      <div className="tutu-card p-5 sm:p-6 border border-tutu-secondary/40 space-y-3">
+      <div className="tutu-card p-5 sm:p-6 border border-[#E4E6F5] bg-white space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-1.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="font-display font-bold text-base text-tutu-light">
+              <h2 className="font-display font-bold text-base sm:text-lg text-tutu-light">
                 Divulgação Pública de Imagem (LGPD — Opcional)
               </h2>
               <span
-                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
                   participant.imagePublicityConsent
-                    ? 'bg-tutu-lime text-tutu-dark'
-                    : 'bg-tutu-secondary/35 text-tutu-light/80 border border-tutu-secondary/50'
+                    ? 'bg-tutu-lime text-white'
+                    : 'bg-tutu-secondary text-tutu-muted border border-[#D9DCF0]'
                 }`}
               >
                 {participant.imagePublicityConsent ? 'Autorizada' : 'Não autorizada'}
               </span>
               {participant.imagePublicityConsentVersion && (
-                <span className="px-2 py-0.5 rounded-md bg-tutu-dark/80 border border-tutu-secondary/40 text-[10px] font-mono text-tutu-light/70">
+                <span className="px-2.5 py-0.5 rounded-md bg-tutu-dark border border-[#E4E6F5] text-xs font-mono text-tutu-muted">
                   Termo {participant.imagePublicityConsentVersion}
                 </span>
               )}
             </div>
-            <p className="text-xs text-tutu-light/75 leading-relaxed">
-              Autorizo, de forma <strong>livre, opcional e revogável a qualquer momento</strong> (LGPD, Art. 7º, I), a divulgação institucional de fotos e vídeos registrados durante o Desafio Global Summit 2026 nos canais oficiais do evento e das startups participantes (Ex Devedor, Sign e Editora Escreva). As evidências enviadas para validação de missões permanecem privadas e sua participação ou pontuação não dependem desta autorização.
+            <p className="text-sm sm:text-base text-tutu-muted leading-relaxed">
+              Autorizo, de forma <strong>livre, opcional e revogável a qualquer momento</strong> (LGPD, Art. 7º, I), a divulgação institucional de fotos e vídeos registrados durante o {identity.eventName} nos canais oficiais do evento e da organização participante ({identity.activeOrganizationsListLabel}). As evidências enviadas para validação de missões permanecem privadas e sua participação ou pontuação não dependem desta autorização.
             </p>
             {participant.imagePublicityConsentUpdatedAt && (
-              <p className="text-[11px] text-tutu-light/55">
+              <p className="text-sm text-tutu-muted">
                 Última decisão registrada em{' '}
                 {new Date(participant.imagePublicityConsentUpdatedAt).toLocaleString('pt-BR')}
               </p>
@@ -398,7 +446,7 @@ export const ProfilePage: React.FC = () => {
               await updateImagePublicityConsent(!Boolean(participant.imagePublicityConsent));
               setIsUpdatingConsent(false);
             }}
-            className={`min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold shrink-0 self-start disabled:opacity-50 ${
+            className={`min-h-[46px] px-4 py-2.5 rounded-xl text-sm font-bold shrink-0 self-start disabled:opacity-50 ${
               participant.imagePublicityConsent ? 'btn-tutu-outline' : 'btn-tutu-lime'
             }`}
           >

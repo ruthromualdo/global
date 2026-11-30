@@ -68,6 +68,31 @@ export function closeDatabaseGracefully(): { checkpointed: boolean; closed: bool
 }
 
 export const MAX_PARTICIPANT_POINTS = 1000;
+export const CURRENT_PRIVACY_NOTICE_VERSION = 'v1-2026-11';
+
+export function validatePrivacyNoticeAcceptance(payload: {
+  privacyNoticeAccepted?: unknown;
+  privacyNoticeVersion?: unknown;
+}):
+  | { ok: true; acceptedAt: string; version: string }
+  | { ok: false; httpStatus: 400; code: 'PRIVACY_NOTICE_REQUIRED'; error: string } {
+  if (payload.privacyNoticeAccepted !== true) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      code: 'PRIVACY_NOTICE_REQUIRED',
+      error:
+        'É obrigatório declarar ciência do Aviso de Privacidade antes de concluir o cadastro.',
+    };
+  }
+  // A versão oficial vigente é determinada exclusivamente pelo backend,
+  // ignorando qualquer valor arbitrário enviado pelo cliente.
+  return {
+    ok: true,
+    acceptedAt: new Date().toISOString(),
+    version: CURRENT_PRIVACY_NOTICE_VERSION,
+  };
+}
 export const MISSION_UNLOCK_POINTS = 20;
 export const MISSION_COMPLETION_POINTS = 180;
 export const MISSION_MAX_SPEED_BONUS = 50;
@@ -98,8 +123,12 @@ function ensureColumnExists(tableName: string, columnName: string, columnDefinit
  */
 export function getMissionConfiguredDurationSeconds(missionId: string): number {
   const missionRow = db
-    .prepare('SELECT timer_minutes FROM missions WHERE id = ? LIMIT 1')
-    .get(missionId) as { timer_minutes: number | null } | undefined;
+    .prepare('SELECT timer_minutes, timer_enabled FROM missions WHERE id = ? LIMIT 1')
+    .get(missionId) as { timer_minutes: number | null; timer_enabled?: number | null } | undefined;
+
+  if (missionRow && missionRow.timer_enabled !== undefined && missionRow.timer_enabled !== null && Number(missionRow.timer_enabled) === 0) {
+    return 0;
+  }
 
   if (missionRow && missionRow.timer_minutes !== null && missionRow.timer_minutes !== undefined) {
     const min = Math.max(
@@ -533,6 +562,89 @@ export function reconcileLegacyFirstMissionUnlockPointsInDb(): void {
   }
 }
 
+export type AdminBootstrapResult =
+  | 'created'
+  | 'skipped_existing'
+  | 'skipped_unconfigured'
+  | 'skipped_weak_password';
+
+/**
+ * Provisionamento seguro e explícito do primeiro administrador via variáveis de ambiente
+ * (ADMIN_INITIAL_EMAIL e ADMIN_INITIAL_PASSWORD).
+ * - Nunca utiliza credenciais fixas em código-fonte.
+ * - Nunca sobrescreve a senha ou o perfil de uma conta já existente durante reinicializações.
+ * - Para redefinição explícita de senha administrativa, utilize `npm run setup:admin`.
+ */
+export function provisionInitialAdminInDb(
+  targetDb: DatabaseSync = db,
+  env: NodeJS.ProcessEnv = process.env
+): AdminBootstrapResult {
+  const envAdminEmail = env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase();
+  const envAdminPassword = env.ADMIN_INITIAL_PASSWORD;
+  const envAdminName = env.ADMIN_INITIAL_NAME?.trim() || 'Administrador Geral';
+
+  if (!envAdminEmail || !envAdminPassword) {
+    return 'skipped_unconfigured';
+  }
+
+  if (envAdminPassword.length < 8) {
+    console.warn(
+      '[RBAC] ADMIN_INITIAL_PASSWORD deve possuir no mínimo 8 caracteres. Provisionamento ignorado.'
+    );
+    return 'skipped_weak_password';
+  }
+
+  const existingUser = targetDb
+    .prepare('SELECT id FROM participants WHERE LOWER(email) = ?')
+    .get(envAdminEmail) as { id: string } | undefined;
+
+  if (existingUser) {
+    console.log(
+      `[RBAC] Conta existente preservada na inicialização (sem redefinição automática de senha): ${envAdminEmail}`
+    );
+    return 'skipped_existing';
+  }
+
+  const passwordHash = hashPassword(envAdminPassword);
+  const adminId = `admin-${Date.now()}`;
+  const initials = envAdminName
+    .split(/\s+/)
+    .map((p) => p[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+  const nowStr = new Date().toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  targetDb
+    .prepare(`
+      INSERT INTO participants (
+        id, name, nickname, email, password_hash, role, avatar, points,
+        ranking_position, completed_missions_count, visited_startups_json,
+        registered_at, status,
+        show_nickname_in_public_ranking, allow_activity_notifications,
+        share_startup_interests, is_current_session
+      ) VALUES (?, ?, ?, ?, ?, 'ADMIN', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 0)
+    `)
+    .run(
+      adminId,
+      envAdminName,
+      envAdminName.split(/\s+/)[0],
+      envAdminEmail,
+      passwordHash,
+      initials || 'AD',
+      nowStr
+    );
+
+  console.log(`[RBAC] Primeira conta administrativa criada via ambiente: ${envAdminEmail}`);
+  return 'created';
+}
+
 /**
  * Inicializa o schema, executa migração compatível de RBAC (PARTICIPANT / ADMIN)
  * e garante os catálogos essenciais do sistema.
@@ -559,88 +671,8 @@ export function initializeDatabase(): void {
       db.exec('ALTER TABLE participants ADD COLUMN startup_id TEXT;');
     }
 
-    // Provisionamento opcional do primeiro ADMIN via variáveis de ambiente (sem credenciais fixas no código)
-    const envAdminEmail = process.env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase();
-    const envAdminPassword = process.env.ADMIN_INITIAL_PASSWORD;
-    const envAdminName = process.env.ADMIN_INITIAL_NAME?.trim() || 'Administrador Geral';
-
-    if (envAdminEmail && envAdminPassword) {
-      if (envAdminPassword.length < 8) {
-        console.warn(
-          '[RBAC] ADMIN_INITIAL_PASSWORD deve possuir no mínimo 8 caracteres. Provisionamento ignorado.'
-        );
-      } else {
-        const passwordHash = hashPassword(envAdminPassword);
-        const existingUser = db
-          .prepare('SELECT id FROM participants WHERE LOWER(email) = ?')
-          .get(envAdminEmail) as { id: string } | undefined;
-
-        if (existingUser) {
-          db.prepare(
-            "UPDATE participants SET role = 'ADMIN', password_hash = ?, status = 'Ativo' WHERE id = ?"
-          ).run(passwordHash, existingUser.id);
-          console.log(`[RBAC] Conta administrativa atualizada via ambiente: ${envAdminEmail}`);
-        } else {
-          const adminId = `admin-${Date.now()}`;
-          const initials = envAdminName
-            .split(/\s+/)
-            .map((p) => p[0])
-            .join('')
-            .slice(0, 2)
-            .toUpperCase();
-          const nowStr = new Date().toLocaleString('pt-BR', {
-            day: '2-digit',
-            month: '2-digit',
-            year: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-          });
-          db.prepare(`
-            INSERT INTO participants (
-              id, name, nickname, email, password_hash, role, avatar, points,
-              ranking_position, completed_missions_count, visited_startups_json,
-              registered_at, status,
-              show_nickname_in_public_ranking, allow_activity_notifications,
-              share_startup_interests, is_current_session
-            ) VALUES (?, ?, ?, ?, ?, 'ADMIN', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 0)
-          `).run(
-            adminId,
-            envAdminName,
-            envAdminName.split(/\s+/)[0],
-            envAdminEmail,
-            passwordHash,
-            initials || 'AD',
-            nowStr
-          );
-          console.log(`[RBAC] Primeira conta administrativa criada via ambiente: ${envAdminEmail}`);
-        }
-      }
-    }
-
-    // Garante usuário admin padrão "Global" caso ainda não exista no banco
-    const defaultGlobalAdminEmail = 'global@unne.cloud';
-    const existingGlobalAdmin = db
-      .prepare('SELECT id FROM participants WHERE LOWER(email) = ?')
-      .get(defaultGlobalAdminEmail) as { id: string } | undefined;
-    if (!existingGlobalAdmin) {
-      const globalAdminHash = hashPassword('Gl0b4l2026');
-      const nowStr = new Date().toLocaleString('pt-BR', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-      db.prepare(`
-        INSERT INTO participants (
-          id, name, nickname, email, password_hash, role, avatar, points,
-          ranking_position, completed_missions_count, visited_startups_json,
-          registered_at, status,
-          show_nickname_in_public_ranking, allow_activity_notifications,
-          share_startup_interests, is_current_session
-        ) VALUES ('admin-global', 'Global', 'Global', ?, ?, 'ADMIN', 'GL', 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 0)
-      `).run(defaultGlobalAdminEmail, globalAdminHash, nowStr);
-    }
+    // Provisionamento inicial seguro de ADMIN (sem credenciais fixas e sem sobrescrever senhas em reinicializações)
+    provisionInitialAdminInDb(db, process.env);
 
     // 1. Event Settings
     const settingsCount = (
@@ -797,6 +829,8 @@ export function initializeDatabase(): void {
     ensureColumnExists('missions', 'is_surprise', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumnExists('missions', 'external_link', 'TEXT');
     ensureColumnExists('missions', 'required_evidence_count', 'INTEGER NOT NULL DEFAULT 1');
+    ensureColumnExists('missions', 'available_from', 'TEXT');
+    ensureColumnExists('missions', 'timer_enabled', 'INTEGER NOT NULL DEFAULT 1');
 
     // Múltiplas evidências exclusivamente para a missão bônus etapa 5 (ms-2026-bonus-05)
     db.prepare(
@@ -937,6 +971,9 @@ export function initializeDatabase(): void {
     ensureColumnExists('participants', 'image_publicity_consent', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumnExists('participants', 'image_publicity_consent_updated_at', 'TEXT');
     ensureColumnExists('participants', 'image_publicity_consent_version', 'TEXT');
+    ensureColumnExists('participants', 'privacy_notice_accepted', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumnExists('participants', 'privacy_notice_accepted_at', 'TEXT');
+    ensureColumnExists('participants', 'privacy_notice_version', 'TEXT');
     ensureColumnExists('participants', 'disqualified_at', 'TEXT');
     ensureColumnExists('participants', 'disqualified_by', 'TEXT');
     ensureColumnExists('participants', 'disqualification_reason', 'TEXT');
@@ -1048,6 +1085,22 @@ export function initializeDatabase(): void {
       );
     }
 
+    // Sincronização idempotente da missão ms-2026-exdev-03 (Tutu na prática):
+    // atualiza para print da interação com o Tutu preservando histórico e pontuação.
+    db.prepare(`
+      UPDATE missions
+      SET description = ?,
+          completion_criteria = ?,
+          requires_evidence = 1,
+          evidence_type = 'print',
+          external_link = COALESCE(external_link, 'https://tutu.exdevedor.com/login')
+      WHERE id = 'ms-2026-exdev-03'
+        AND (evidence_type = 'text' OR completion_criteria LIKE '%print da tela do Tutu%')
+    `).run(
+      'Faça uma pergunta ao Tutu sobre organização financeira e envie um print da interação com o Tutu.',
+      'Evidência obrigatória: print da interação com o Tutu. Restrição: não exponha dados financeiros ou informações pessoais sensíveis.'
+    );
+
     ensureDailyRankingSchema(db);
     ensureDailyRankingsClosedUpTo(db);
     ensureEvidenceStorageDir();
@@ -1100,6 +1153,13 @@ export function mapParticipantRow(row: Record<string, unknown>): Participant {
       : null,
     imagePublicityConsentVersion: row.image_publicity_consent_version
       ? String(row.image_publicity_consent_version)
+      : null,
+    privacyNoticeAccepted: Boolean(row.privacy_notice_accepted),
+    privacyNoticeAcceptedAt: row.privacy_notice_accepted_at
+      ? String(row.privacy_notice_accepted_at)
+      : null,
+    privacyNoticeVersion: row.privacy_notice_version
+      ? String(row.privacy_notice_version)
       : null,
   };
 }
@@ -1156,6 +1216,10 @@ export function mapMissionRow(row: Record<string, unknown>): Mission {
       row.timer_minutes !== null && row.timer_minutes !== undefined
         ? Number(row.timer_minutes)
         : null,
+    timerEnabled:
+      row.timer_enabled === undefined || row.timer_enabled === null
+        ? true
+        : Boolean(row.timer_enabled),
     sequenceOrder:
       row.sequence_order !== null && row.sequence_order !== undefined
         ? Number(row.sequence_order)
@@ -1191,6 +1255,33 @@ export function mapMissionRow(row: Record<string, unknown>): Mission {
         : null,
     allowSharedEvidence: Boolean(row.allow_shared_evidence),
     externalLink: row.external_link ? String(row.external_link) : undefined,
+    availableFrom: row.available_from ? String(row.available_from) : null,
+  };
+}
+
+/**
+ * Verifica se uma missão com data/horário de liberação configurado (`available_from`)
+ * ainda está antes do período autorizado.
+ */
+export function isMissionBeforeAvailableFrom(
+  availableFrom: unknown,
+  nowMs: number = Date.now()
+): { blocked: boolean; availableFromIso: string | null; availableFromMs: number | null } {
+  if (availableFrom === null || availableFrom === undefined) {
+    return { blocked: false, availableFromIso: null, availableFromMs: null };
+  }
+  const trimmed = String(availableFrom).trim();
+  if (!trimmed) {
+    return { blocked: false, availableFromIso: null, availableFromMs: null };
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) {
+    return { blocked: false, availableFromIso: trimmed, availableFromMs: null };
+  }
+  return {
+    blocked: nowMs < parsedMs,
+    availableFromIso: trimmed,
+    availableFromMs: parsedMs,
   };
 }
 

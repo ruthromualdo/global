@@ -104,6 +104,8 @@ export const authService = {
     phone: string;
     password?: string;
     acceptedTerms: boolean;
+    privacyNoticeAccepted: boolean;
+    privacyNoticeVersion?: string;
   }): Promise<{
     ok: boolean;
     status: number;

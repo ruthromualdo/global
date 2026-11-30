@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS participants (
   image_publicity_consent INTEGER NOT NULL DEFAULT 0,
   image_publicity_consent_updated_at TEXT,
   image_publicity_consent_version TEXT,
+  privacy_notice_accepted INTEGER NOT NULL DEFAULT 0,
+  privacy_notice_accepted_at TEXT,
+  privacy_notice_version TEXT,
   disqualified_at TEXT,
   disqualified_by TEXT,
   disqualification_reason TEXT
@@ -93,7 +96,9 @@ CREATE TABLE IF NOT EXISTS missions (
   max_video_seconds INTEGER,
   allow_shared_evidence INTEGER NOT NULL DEFAULT 0,
   is_surprise INTEGER NOT NULL DEFAULT 0,
-  external_link TEXT
+  external_link TEXT,
+  available_from TEXT,
+  timer_enabled INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS participant_missions (

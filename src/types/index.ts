@@ -10,7 +10,7 @@ export type MissionCategory =
   | 'Missão surpresa'
   | 'Bônus';
 
-export type MissionTrackId = 'ex_devedor' | 'sign' | 'editora_escreva' | 'bonus';
+export type MissionTrackId = 'ex_devedor' | 'sign' | 'editora_escreva' | 'bonus' | 'dia_do_ex';
 
 export type EvidenceRequirementType =
   | 'photo'
@@ -57,6 +57,9 @@ export interface Participant {
   imagePublicityConsent?: boolean;
   imagePublicityConsentUpdatedAt?: string | null;
   imagePublicityConsentVersion?: string | null;
+  privacyNoticeAccepted?: boolean;
+  privacyNoticeAcceptedAt?: string | null;
+  privacyNoticeVersion?: string | null;
 }
 
 export interface Startup {
@@ -105,6 +108,7 @@ export interface Mission {
   completionPoints?: number;
   maxSpeedBonus?: number;
   timerMinutes?: number | null;
+  timerEnabled?: boolean;
   durationSeconds?: number;
   startedAtMs?: number | null;
   submittedAtMs?: number | null;
@@ -122,6 +126,7 @@ export interface Mission {
   maxVideoSeconds?: number | null;
   allowSharedEvidence?: boolean;
   externalLink?: string;
+  availableFrom?: string | null;
 }
 
 export interface EvidenceFileItem {

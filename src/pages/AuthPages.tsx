@@ -1,15 +1,20 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, CheckCircle2, KeyRound, Lock, Mail, Phone, ShieldCheck, User } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Eye, EyeOff, KeyRound, Lock, Mail, Phone, ShieldCheck, User } from 'lucide-react';
 import { useAppStore } from '../hooks/useAppStore';
+import { resolveEventIdentity } from '../utils/eventBranding';
+
+export const PRIVACY_NOTICE_VERSION = 'v1-2026-11';
 import { authService } from '../services/authService';
 import { maskBrazilianPhoneInput, validateBrazilianPhone } from '../utils/formatters';
 
 export const LoginPage: React.FC = () => {
-  const { loginDemo } = useAppStore();
+  const { loginDemo, eventSettings, startups } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -23,17 +28,17 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="w-full max-w-md mx-auto px-3 sm:px-4 py-6 sm:py-12">
+    <div className="w-full max-w-md mx-auto px-4 py-6 sm:py-12 pb-12">
       <div className="tutu-card p-5 sm:p-8 space-y-6">
         <div className="space-y-2 text-center">
-          <span className="inline-block px-3 py-1 rounded-full bg-tutu-secondary/40 text-tutu-lime text-xs font-bold uppercase tracking-wider">
-            Passaporte do Participante
+          <span className="inline-block px-3 py-1 rounded-full bg-tutu-secondary text-tutu-highlight text-xs font-bold uppercase tracking-wider">
+            {identity.eventWithOrganization}
           </span>
-          <h1 className="font-display font-bold text-2xl sm:text-3xl text-tutu-light">
+          <h1 className="font-display font-bold heading-fluid-lg text-tutu-light">
             Entrar na Plataforma
           </h1>
-          <p className="text-xs text-tutu-light/75 leading-relaxed">
-            Acesse sua conta para acompanhar suas missões, pontos e posição no ranking.
+          <p className="body-fluid text-tutu-muted">
+            Acesse sua conta para ver suas missões, pontos e posição no ranking.
           </p>
         </div>
 
@@ -41,21 +46,22 @@ export const LoginPage: React.FC = () => {
           <div>
             <label
               htmlFor="login-email"
-              className="block text-xs font-semibold uppercase tracking-wider text-tutu-light/80 mb-1.5"
+              className="block text-sm font-semibold text-tutu-light mb-1.5"
             >
-              E-mail do Participante
+              Seu e-mail
             </label>
             <div className="relative">
-              <Mail className="w-4 h-4 text-tutu-light/50 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Mail className="w-4 h-4 text-tutu-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 id="login-email"
                 type="email"
+                inputMode="email"
                 required
                 autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className="input-tutu pl-10 text-sm"
-                placeholder="seu.email@exemplo.br"
+                className="input-tutu pl-10"
+                placeholder="seu.email@exemplo.com"
               />
             </div>
           </div>
@@ -64,52 +70,61 @@ export const LoginPage: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
               <label
                 htmlFor="login-password"
-                className="block text-xs font-semibold uppercase tracking-wider text-tutu-light/80"
+                className="block text-sm font-semibold text-tutu-light"
               >
                 Senha
               </label>
-              <Link to="/recuperar-senha" className="text-xs text-tutu-lime hover:underline py-0.5">
+              <Link to="/recuperar-senha" className="min-h-[36px] inline-flex items-center text-sm font-semibold text-tutu-highlight hover:underline">
                 Esqueceu a senha?
               </Link>
             </div>
             <div className="relative">
-              <Lock className="w-4 h-4 text-tutu-light/50 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Lock className="w-4 h-4 text-tutu-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 id="login-password"
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 required
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="input-tutu pl-10 text-sm"
+                placeholder="Digite sua senha"
+                className="input-tutu pl-10 pr-12"
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                className="absolute right-1 top-1/2 -translate-y-1/2 w-11 h-11 rounded-xl flex items-center justify-center text-tutu-muted hover:text-tutu-highlight transition-colors"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
             </div>
           </div>
 
           <button
             type="submit"
             disabled={loading}
-            className="min-h-[48px] w-full py-3.5 px-4 btn-tutu-lime text-sm flex items-center justify-center gap-2"
+            className="min-h-[52px] w-full py-3.5 px-4 btn-tutu-lime text-base font-bold flex items-center justify-center gap-2"
           >
-            <span>{loading ? 'Acessando...' : 'Entrar no Desafio Global'}</span>
+            <span>{loading ? 'Entrando...' : 'Entrar no Desafio'}</span>
             <ArrowRight className="w-4 h-4 shrink-0" />
           </button>
         </form>
 
-        <div className="pt-4 border-t border-tutu-secondary/40 text-center space-y-3 text-xs">
-          <p className="text-tutu-light/75">
-            Ainda não tem passaporte no evento?{' '}
-            <Link to="/cadastro" className="text-tutu-lime font-bold hover:underline inline-block py-1">
+        <div className="pt-4 border-t border-[#E4E6F5] text-center space-y-3 text-sm sm:text-base">
+          <p className="text-tutu-muted">
+            Ainda não tem conta?{' '}
+            <Link to="/cadastro" className="text-tutu-highlight font-bold hover:underline inline-flex items-center min-h-[44px]">
               Criar cadastro gratuito
             </Link>
           </p>
 
-          <div className="pt-2 border-t border-tutu-secondary/25 flex justify-center">
+          <div className="pt-2 border-t border-[#E4E6F5] flex justify-center">
             <Link
               to="/admin/login"
-              className="inline-flex items-center gap-1.5 text-[11px] text-tutu-light/55 hover:text-tutu-light/90 transition-colors py-1.5 px-3 rounded-lg"
+              className="min-h-[44px] inline-flex items-center gap-1.5 text-sm text-tutu-muted hover:text-tutu-light transition-colors px-3 rounded-xl"
             >
-              <ShieldCheck className="w-3.5 h-3.5 text-tutu-secondary shrink-0" />
+              <ShieldCheck className="w-4 h-4 text-tutu-lime shrink-0" />
               <span>Acesso administrativo</span>
             </Link>
           </div>
@@ -120,7 +135,8 @@ export const LoginPage: React.FC = () => {
 };
 
 export const RegisterPage: React.FC = () => {
-  const { registerDemo, notify } = useAppStore();
+  const { registerDemo, notify, eventSettings, startups } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
   const navigate = useNavigate();
 
   const [name, setName] = useState('');
@@ -128,25 +144,32 @@ export const RegisterPage: React.FC = () => {
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const phoneValidation = validateBrazilianPhone(phone);
     if (!phoneValidation.valid) {
-      notify(
-        'Telefone inválido',
-        phoneValidation.error || 'Informe um telefone ou WhatsApp brasileiro válido com DDD.',
-        'error'
-      );
+      const msg = phoneValidation.error || 'Informe um telefone ou WhatsApp brasileiro válido com DDD.';
+      setFormError(msg);
+      notify('Telefone inválido', msg, 'error');
       return;
     }
     if (password !== confirmPassword) {
-      notify('Senhas divergentes', 'A confirmação de senha deve coincidir com a senha informada.', 'error');
+      const msg = 'As duas senhas digitadas precisam ser iguais.';
+      setFormError(msg);
+      notify('Senhas divergentes', msg, 'error');
       return;
     }
     if (!acceptedTerms) {
-      notify('Termos obrigatórios', 'Confirme o aceite dos Termos de Uso e Política de Privacidade.', 'error');
+      const msg =
+        'Declare ciência do Aviso de Privacidade marcando a caixa de seleção antes de concluir o cadastro.';
+      setFormError(msg);
+      notify('Aviso de Privacidade obrigatório', msg, 'error');
       return;
     }
 
@@ -156,37 +179,49 @@ export const RegisterPage: React.FC = () => {
       phone: phoneValidation.normalized,
       password,
       acceptedTerms,
+      privacyNoticeAccepted: acceptedTerms,
+      privacyNoticeVersion: PRIVACY_NOTICE_VERSION,
     });
     if (res.ok) {
       navigate('/app/dashboard');
+    } else if (res.error) {
+      setFormError(res.error);
     }
   };
 
   return (
-    <div className="w-full max-w-lg mx-auto px-3 sm:px-4 py-6 sm:py-10">
+    <div className="w-full max-w-lg mx-auto px-4 py-6 sm:py-10 pb-12">
       <div className="tutu-card p-5 sm:p-8 space-y-6">
         <div className="space-y-2">
-          <span className="inline-block px-3 py-1 rounded-full bg-tutu-secondary/40 text-tutu-lime text-xs font-bold uppercase tracking-wider">
-            Passaporte do Participante
+          <span className="inline-block px-3 py-1 rounded-full bg-tutu-secondary text-tutu-highlight text-xs font-bold uppercase tracking-wider">
+            {identity.eventWithOrganization}
           </span>
-          <h1 className="font-display font-bold text-2xl sm:text-3xl text-tutu-light">
+          <h1 className="font-display font-bold heading-fluid-lg text-tutu-light">
             Criar Cadastro
           </h1>
-          <p className="text-xs text-tutu-light/75 leading-relaxed">
-            Preencha os campos abaixo para iniciar sua jornada gamificada nos dias 24, 25 e 26 de novembro.
+          <p className="body-fluid text-tutu-muted">
+            {identity.displayDates
+              ? `Preencha seus dados abaixo para participar do ${identity.eventName} (${identity.displayDates}).`
+              : `Preencha seus dados abaixo para participar do ${identity.eventName}.`}
           </p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          {formError && (
+            <div className="p-4 alert-danger text-sm sm:text-base leading-relaxed font-medium">
+              {formError}
+            </div>
+          )}
+
           <div>
             <label
               htmlFor="register-name"
-              className="block text-xs font-semibold uppercase tracking-wider text-tutu-light/80 mb-1.5"
+              className="block text-xs font-semibold uppercase tracking-wider text-tutu-muted mb-1.5"
             >
               Nome Completo
             </label>
             <div className="relative">
-              <User className="w-4 h-4 text-tutu-light/50 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <User className="w-4 h-4 text-tutu-muted/80 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 id="register-name"
                 type="text"
@@ -195,7 +230,7 @@ export const RegisterPage: React.FC = () => {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Ex.: Marina Costa"
-                className="input-tutu pl-10 text-sm"
+                className="input-tutu pl-10"
               />
             </div>
           </div>
@@ -203,21 +238,22 @@ export const RegisterPage: React.FC = () => {
           <div>
             <label
               htmlFor="register-email"
-              className="block text-xs font-semibold uppercase tracking-wider text-tutu-light/80 mb-1.5"
+              className="block text-xs font-semibold uppercase tracking-wider text-tutu-muted mb-1.5"
             >
               E-mail
             </label>
             <div className="relative">
-              <Mail className="w-4 h-4 text-tutu-light/50 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Mail className="w-4 h-4 text-tutu-muted/80 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 id="register-email"
                 type="email"
+                inputMode="email"
                 required
                 autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="voce@exemplo.com.br"
-                className="input-tutu pl-10 text-sm"
+                className="input-tutu pl-10"
               />
             </div>
           </div>
@@ -225,21 +261,22 @@ export const RegisterPage: React.FC = () => {
           <div>
             <label
               htmlFor="register-phone"
-              className="block text-xs font-semibold uppercase tracking-wider text-tutu-light/80 mb-1.5"
+              className="block text-xs font-semibold uppercase tracking-wider text-tutu-muted mb-1.5"
             >
               Telefone / WhatsApp
             </label>
             <div className="relative">
-              <Phone className="w-4 h-4 text-tutu-light/50 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Phone className="w-4 h-4 text-tutu-muted/80 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 id="register-phone"
                 type="tel"
+                inputMode="tel"
                 required
                 autoComplete="tel"
                 value={phone}
                 onChange={(e) => setPhone(maskBrazilianPhoneInput(e.target.value))}
                 placeholder="(61) 99999-9999"
-                className="input-tutu pl-10 text-sm"
+                className="input-tutu pl-10"
               />
             </div>
           </div>
@@ -248,73 +285,106 @@ export const RegisterPage: React.FC = () => {
             <div>
               <label
                 htmlFor="register-password"
-                className="block text-xs font-semibold uppercase tracking-wider text-tutu-light/80 mb-1.5"
+                className="block text-xs font-semibold uppercase tracking-wider text-tutu-muted mb-1.5"
               >
                 Senha
               </label>
-              <input
-                id="register-password"
-                type="password"
-                required
-                autoComplete="new-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Mínimo 6 caracteres"
-                className="input-tutu text-sm"
-              />
+              <div className="relative">
+                <input
+                  id="register-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Mínimo 6 caracteres"
+                  className="input-tutu pr-11"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg flex items-center justify-center text-tutu-muted hover:text-tutu-lime transition-colors"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
             <div>
               <label
                 htmlFor="register-confirm-password"
-                className="block text-xs font-semibold uppercase tracking-wider text-tutu-light/80 mb-1.5"
+                className="block text-xs font-semibold uppercase tracking-wider text-tutu-muted mb-1.5"
               >
                 Confirmação de Senha
               </label>
-              <input
-                id="register-confirm-password"
-                type="password"
-                required
-                autoComplete="new-password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Repita a senha"
-                className="input-tutu text-sm"
-              />
+              <div className="relative">
+                <input
+                  id="register-confirm-password"
+                  type={showConfirmPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Repita a senha"
+                  className="input-tutu pr-11"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPassword((prev) => !prev)}
+                  aria-label={showConfirmPassword ? 'Ocultar confirmação de senha' : 'Mostrar confirmação de senha'}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg flex items-center justify-center text-tutu-muted hover:text-tutu-lime transition-colors"
+                >
+                  {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
           </div>
 
-          <label className="flex items-start gap-3 p-3.5 rounded-xl bg-tutu-dark/60 border border-tutu-secondary/50 cursor-pointer text-xs text-tutu-light/85">
+          <label className="flex items-start gap-3 p-4 rounded-2xl bg-[#FAF9FF] border-2 border-[#D2CEFA] cursor-pointer text-sm sm:text-base text-tutu-light">
             <input
               type="checkbox"
               checked={acceptedTerms}
               onChange={(e) => setAcceptedTerms(e.target.checked)}
-              className="mt-0.5 accent-tutu-lime w-4 h-4 rounded shrink-0"
+              className="mt-1 accent-tutu-lime w-5 h-5 rounded shrink-0"
             />
             <span className="leading-relaxed">
-              Li e concordo com os{' '}
-              <Link to="/termos" className="text-tutu-lime underline">
-                Termos de Uso
-              </Link>{' '}
-              e com a{' '}
-              <Link to="/privacidade" className="text-tutu-lime underline">
-                Política de Privacidade
-              </Link>{' '}
-              do evento.
+              Declaro que li e estou ciente do{' '}
+              <a
+                href="#/privacidade"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-tutu-highlight font-bold underline"
+              >
+                Aviso de Privacidade
+              </a>
+              , que explica como meus dados pessoais são tratados na plataforma.{' '}
+              <span className="block text-sm text-tutu-muted mt-1.5">
+                Consulte também os{' '}
+                <a
+                  href="#/termos"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-tutu-highlight font-semibold underline"
+                >
+                  Termos de Uso
+                </a>{' '}
+                (abre em nova aba sem perder o preenchimento).
+              </span>
             </span>
           </label>
 
           <button
             type="submit"
-            className="min-h-[48px] w-full py-3.5 px-4 btn-tutu-lime text-sm flex items-center justify-center gap-2"
+            className="min-h-[52px] w-full py-3.5 px-4 btn-tutu-lime text-base font-bold flex items-center justify-center gap-2"
           >
             <span>Concluir Cadastro e Acessar</span>
             <ArrowRight className="w-4 h-4 shrink-0" />
           </button>
         </form>
 
-        <p className="text-xs text-center text-tutu-light/75">
+        <p className="text-sm text-center text-tutu-muted">
           Já possui cadastro?{' '}
-          <Link to="/login" className="text-tutu-lime font-bold hover:underline inline-block py-1">
+          <Link to="/login" className="text-tutu-highlight font-bold hover:underline inline-flex items-center min-h-[44px]">
             Fazer login
           </Link>
         </p>
@@ -398,49 +468,59 @@ export const PasswordRecoveryPage: React.FC = () => {
   );
 };
 
-export const TermsOfUsePage: React.FC = () => (
-  <div className="w-full max-w-4xl mx-auto px-3 sm:px-4 py-6 sm:py-12">
-    <div className="tutu-card p-5 sm:p-10 space-y-6">
-      <div className="flex items-start sm:items-center gap-3">
-        <ShieldCheck className="w-7 h-7 text-tutu-lime shrink-0 mt-1 sm:mt-0" />
-        <h1 className="font-display font-bold text-2xl sm:text-3xl text-tutu-light">
-          Termos de Uso — Desafio Global Summit 2026
-        </h1>
-      </div>
-      <div className="space-y-4 text-sm text-tutu-light/85 leading-relaxed">
-        <p>
-          <strong>1. Objeto da Plataforma:</strong> O Desafio Global Summit 2026 é uma aplicação web gamificada voltada ao engajamento de visitantes durante os dias 24, 25 e 26 de novembro de 2026, na Arena BRB Mané Garrincha, em Brasília/DF.
-        </p>
-        <p>
-          <strong>2. Participação e Pontuação:</strong> Os pontos acumulados decorrem exclusivamente da realização de missões presenciais e interativas junto às startups expositoras (Tutu, Escreve Lab, Futurize e Startup Convidada).
-        </p>
-        <p>
-          <strong>3. Ausência de Sorteio Automático e Condição de Premiação:</strong> Esta plataforma não realiza sorteios automáticos ou jogos de azar. Eventuais reconhecimentos ou premiações dependem de autorização formal da organização e validação jurídica prévia.
-        </p>
-        <p>
-          <strong>4. Conduta do Participante:</strong> É vedado o compartilhamento indevido de códigos de validação fora dos estandes oficiais, sujeito à revisão pela fila de moderação administrativa.
-        </p>
-      </div>
-      <div className="pt-4">
-        <Link
-          to="/cadastro"
-          className="min-h-[44px] px-5 py-2.5 rounded-xl btn-tutu-primary text-xs inline-flex items-center justify-center"
-        >
-          Voltar para o Cadastro
-        </Link>
+export const TermsOfUsePage: React.FC = () => {
+  const { eventSettings, startups } = useAppStore();
+  const identity = resolveEventIdentity(eventSettings, startups);
+
+  return (
+    <div className="w-full max-w-4xl mx-auto px-3 sm:px-4 py-6 sm:py-12">
+      <div className="tutu-card p-5 sm:p-10 space-y-6">
+        <div className="flex items-start sm:items-center gap-3">
+          <ShieldCheck className="w-7 h-7 text-tutu-lime shrink-0 mt-1 sm:mt-0" />
+          <h1 className="font-display font-bold text-2xl sm:text-3xl text-tutu-light">
+            Termos de Uso — {identity.eventName}
+          </h1>
+        </div>
+        <div className="space-y-4 text-base text-tutu-light leading-relaxed">
+          <p>
+            <strong>1. Objeto da Plataforma:</strong> O {identity.eventName} é uma experiência gamificada voltada ao engajamento dos participantes, promovida pela {identity.organizationName}.
+          </p>
+          <p>
+            <strong>2. Participação e Pontuação:</strong> Os pontos acumulados decorrem exclusivamente da realização das missões oficiais configuradas para o evento junto às organizações participantes ({identity.activeOrganizationsListLabel}).
+          </p>
+          <p>
+            <strong>3. Ausência de Sorteio Automático e Condição de Premiação:</strong> Esta plataforma não realiza sorteios automáticos ou jogos de azar. Eventuais reconhecimentos ou premiações dependem de autorização formal da organização e validação jurídica prévia.
+          </p>
+          <p>
+            <strong>4. Conduta do Participante:</strong> É vedado o envio de evidências fraudulentas ou compartilhamento indevido de validações, sujeito à revisão pela fila de moderação administrativa.
+          </p>
+        </div>
+        <div className="pt-4">
+          <Link
+            to="/cadastro"
+            className="min-h-[44px] px-5 py-2.5 rounded-xl btn-tutu-primary text-xs inline-flex items-center justify-center"
+          >
+            Voltar para o Cadastro
+          </Link>
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+};
 
 export const PrivacyPolicyPage: React.FC = () => (
   <div className="w-full max-w-4xl mx-auto px-3 sm:px-4 py-6 sm:py-12">
     <div className="tutu-card p-5 sm:p-10 space-y-6">
-      <div className="flex items-start sm:items-center gap-3">
-        <ShieldCheck className="w-7 h-7 text-tutu-lime shrink-0 mt-1 sm:mt-0" />
-        <h1 className="font-display font-bold text-2xl sm:text-3xl text-tutu-light">
-          Política de Privacidade e Proteção de Dados
-        </h1>
+      <div className="flex items-start sm:items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-start sm:items-center gap-3">
+          <ShieldCheck className="w-7 h-7 text-tutu-lime shrink-0 mt-1 sm:mt-0" />
+          <h1 className="font-display font-bold text-2xl sm:text-3xl text-tutu-light">
+            Aviso de Privacidade e Proteção de Dados
+          </h1>
+        </div>
+        <span className="px-2.5 py-1 rounded-lg bg-tutu-secondary text-tutu-muted text-xs font-mono">
+          Versão {PRIVACY_NOTICE_VERSION}
+        </span>
       </div>
       <div className="space-y-4 text-sm text-tutu-light/85 leading-relaxed">
         <p>
