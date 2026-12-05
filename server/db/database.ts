@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isPostgresDriver } from './dbDriver';
+import { resolveEventTimersEnabled } from '../domain/eventTimerConfig';
 import {
   initialEventSettings,
   initialGovernancePlans,
@@ -40,25 +42,53 @@ export const DB_FILE_PATH = process.env.DESAFIO_DB_PATH
   : path.join(DB_DIR, 'desafio_global.sqlite');
 const SCHEMA_FILE_PATH = path.join(DB_DIR, 'schema.sql');
 
-fs.mkdirSync(path.dirname(DB_FILE_PATH), { recursive: true });
-
-export const db = new DatabaseSync(DB_FILE_PATH);
-
+let sqliteInstance: DatabaseSync | null = null;
 let isDatabaseClosed = false;
 
+export function isSqliteDatabaseOpened(): boolean {
+  return sqliteInstance !== null && !isDatabaseClosed;
+}
+
+function getSqliteInstance(): DatabaseSync {
+  if (!sqliteInstance) {
+    if (isPostgresDriver(process.env)) {
+      throw new Error(
+        '[SQLite Guard] Tentativa bloqueada de abrir SQLite com DB_DRIVER=postgres ativo.'
+      );
+    }
+    fs.mkdirSync(path.dirname(DB_FILE_PATH), { recursive: true });
+    sqliteInstance = new DatabaseSync(DB_FILE_PATH);
+    isDatabaseClosed = false;
+  }
+  return sqliteInstance;
+}
+
+/**
+ * Proxy preguiçoso para `DatabaseSync`: evita qualquer abertura, criação de diretório
+ * ou efeito colateral de SQLite durante importação quando `DB_DRIVER=postgres`.
+ */
+export const db: DatabaseSync = new Proxy({} as DatabaseSync, {
+  get(_target, prop) {
+    const instance = getSqliteInstance() as unknown as Record<PropertyKey, unknown>;
+    const value = instance[prop];
+    return typeof value === 'function' ? value.bind(instance) : value;
+  },
+});
+
 export function closeDatabaseGracefully(): { checkpointed: boolean; closed: boolean } {
-  if (isDatabaseClosed) {
+  if (!sqliteInstance || isDatabaseClosed) {
+    isDatabaseClosed = true;
     return { checkpointed: true, closed: true };
   }
   let checkpointed = false;
   try {
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    sqliteInstance.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     checkpointed = true;
   } catch (err) {
     console.error('[SQLite] Aviso ao executar wal_checkpoint(TRUNCATE) no encerramento:', err);
   }
   try {
-    db.close();
+    sqliteInstance.close();
     isDatabaseClosed = true;
     return { checkpointed, closed: true };
   } catch (err) {
@@ -1487,7 +1517,10 @@ export function mapTransactionRow(row: Record<string, unknown>): PointsTransacti
   };
 }
 
-export function mapEventSettingsRow(row: Record<string, unknown>): EventSettings {
+export function mapEventSettingsRow(
+  row: Record<string, unknown>,
+  activeMissionTimerFlags?: Array<boolean | number | null | undefined>
+): EventSettings {
   return {
     eventName: String(row.event_name),
     editionYear: Number(row.edition_year),
@@ -1502,6 +1535,10 @@ export function mapEventSettingsRow(row: Record<string, unknown>): EventSettings
     rewardsLegalNote: String(row.rewards_legal_note),
     rewardsDescription: String(row.rewards_description),
     defaultMissionTimerMinutes: Number(row.default_mission_timer_minutes || 5),
+    timersEnabled: resolveEventTimersEnabled({
+      eventSettingsRow: row,
+      activeMissionTimerFlags,
+    }),
   };
 }
 

@@ -1,3 +1,4 @@
+import '../env';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -123,14 +124,47 @@ export function createConsistentBackup(options?: {
     const countOf = (table: string) =>
       Number((verifyDb!.prepare(`SELECT COUNT(*) as total FROM ${table}`).get() as { total: number }).total);
 
-    const referencedEvidences = verifyDb
+    const referencedPrimary = verifyDb
       .prepare(
-        `SELECT id, evidence_stored_name, evidence_sha256
+        `SELECT id, evidence_stored_name AS stored_name, evidence_sha256 AS sha256
          FROM mission_completions
          WHERE evidence_stored_name IS NOT NULL AND TRIM(evidence_stored_name) != ''
          ORDER BY rowid ASC`
       )
-      .all() as { id: string; evidence_stored_name: string; evidence_sha256: string | null }[];
+      .all() as { id: string; stored_name: string; sha256: string | null }[];
+
+    const hasCompletionFilesTable = Boolean(
+      verifyDb
+        .prepare(
+          "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'mission_completion_files' LIMIT 1"
+        )
+        .get()
+    );
+    const referencedBatch = hasCompletionFilesTable
+      ? (verifyDb
+          .prepare(
+            `SELECT completion_id AS id, stored_name, sha256
+             FROM mission_completion_files
+             WHERE stored_name IS NOT NULL AND TRIM(stored_name) != ''
+             ORDER BY rowid ASC`
+          )
+          .all() as { id: string; stored_name: string; sha256: string | null }[])
+      : [];
+
+    const uniqueByStoredName = new Map<
+      string,
+      { id: string; evidence_stored_name: string; evidence_sha256: string | null }
+    >();
+    for (const ref of [...referencedPrimary, ...referencedBatch]) {
+      if (!uniqueByStoredName.has(ref.stored_name)) {
+        uniqueByStoredName.set(ref.stored_name, {
+          id: ref.id,
+          evidence_stored_name: ref.stored_name,
+          evidence_sha256: ref.sha256,
+        });
+      }
+    }
+    const referencedEvidences = Array.from(uniqueByStoredName.values());
 
     const counts = {
       participants: countOf('participants'),

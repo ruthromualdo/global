@@ -235,6 +235,7 @@ export interface EventSettings {
   rewardsLegalNote: string;
   rewardsDescription: string;
   defaultMissionTimerMinutes?: number;
+  timersEnabled?: boolean;
 }
 
 export interface GovernancePlan {

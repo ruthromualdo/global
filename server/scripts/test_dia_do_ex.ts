@@ -15,6 +15,11 @@ import {
 } from './seedDiaDoEx';
 import { groupValidationsByParticipant } from '../../src/pages/admin/AdminValidationPage';
 import { canRenderInlineEvidenceControls } from '../../src/pages/MissionsCenterPage';
+import { createSqliteMissionEngineRepository } from '../repositories/missionEngine/missionEngineRepository.sqlite';
+import {
+  isEffectiveMissionTimerEnabled,
+  resolveEventTimersEnabled,
+} from '../domain/eventTimerConfig';
 import {
   evaluateCircuitCompletion,
   resolveCompletionCelebration,
@@ -303,25 +308,35 @@ function createCatalogMemoryDb(): DatabaseSync {
   console.log('PASS 8: Conclusão geral só dispara ao concluir as 4 missões do Dia do Ex');
 }
 
-// 13. Verificação específica da UI: controles de envio aparecem diretamente para missão 'Disponível' com timerEnabled: false
+// 13. Verificação do fluxo sequencial guiado na UI + persistência sem cronômetro no backend
 {
   const at0929Brt = Date.parse('2026-12-05T09:29:00-03:00');
   const at0930Brt = Date.parse('2026-12-05T09:30:00-03:00');
 
-  // Missões 1, 2 e 3 (sem cronômetro, status 'Disponível') -> controles de envio VISÍVEIS diretamente
+  // Estado 1 (Abertura): missão 'Disponível' (mesmo sem cronômetro) -> controles de envio OCULTOS (mostra explicação + "Iniciar missão")
   assert.equal(
     canRenderInlineEvidenceControls(
       { status: 'Disponível', timerEnabled: false, availableFrom: null },
       false,
       at0929Brt
     ),
+    false
+  );
+
+  // Estado 2/3 (Após clicar em "Iniciar missão"): status 'Em andamento' -> controles de envio VISÍVEIS
+  assert.equal(
+    canRenderInlineEvidenceControls(
+      { status: 'Em andamento', timerEnabled: false, availableFrom: null },
+      false,
+      at0929Brt
+    ),
     true
   );
 
-  // Missão 4 (sem cronômetro, agendada para 05/12 09h30) -> OCULTA às 09h29 e VISÍVEL às 09h30
+  // Missão 4 agendada (05/12 09h30) -> OCULTA às 09h29 mesmo se 'Em andamento'; VISÍVEL às 09h30 somente em 'Em andamento'
   assert.equal(
     canRenderInlineEvidenceControls(
-      { status: 'Disponível', timerEnabled: false, availableFrom: '2026-12-05T09:30:00-03:00' },
+      { status: 'Em andamento', timerEnabled: false, availableFrom: '2026-12-05T09:30:00-03:00' },
       false,
       at0929Brt
     ),
@@ -333,10 +348,18 @@ function createCatalogMemoryDb(): DatabaseSync {
       false,
       at0930Brt
     ),
+    false
+  );
+  assert.equal(
+    canRenderInlineEvidenceControls(
+      { status: 'Em andamento', timerEnabled: false, availableFrom: '2026-12-05T09:30:00-03:00' },
+      false,
+      at0930Brt
+    ),
     true
   );
 
-  // Evento com cronômetro (timerEnabled: true) -> OCULTO em 'Disponível' e VISÍVEL somente em 'Em andamento'
+  // Evento futuro com cronômetro (timerEnabled: true) -> OCULTO em 'Disponível' e VISÍVEL somente em 'Em andamento'
   assert.equal(
     canRenderInlineEvidenceControls(
       { status: 'Disponível', timerEnabled: true, availableFrom: null },
@@ -354,16 +377,116 @@ function createCatalogMemoryDb(): DatabaseSync {
     true
   );
 
-  // Participante desclassificado -> sempre OCULTO
+  // Participante desclassificado ou missão concluída/bloqueada -> sempre OCULTO
   assert.equal(
     canRenderInlineEvidenceControls(
-      { status: 'Disponível', timerEnabled: false, availableFrom: null },
+      { status: 'Em andamento', timerEnabled: false, availableFrom: null },
       true,
       at0930Brt
     ),
     false
   );
-  console.log('PASS 9: Controles inline de evidência visíveis para timerEnabled=false em status Disponível (e preservados para timerEnabled=true)');
+  assert.equal(
+    canRenderInlineEvidenceControls(
+      { status: 'Concluída', timerEnabled: false, availableFrom: null },
+      false,
+      at0930Brt
+    ),
+    false
+  );
+  assert.equal(
+    canRenderInlineEvidenceControls(
+      { status: 'Bloqueada', timerEnabled: false, availableFrom: null },
+      false,
+      at0930Brt
+    ),
+    false
+  );
+
+  // Política de cronômetros por evento: desativado no evento atual, preservado para eventos futuros
+  assert.equal(resolveEventTimersEnabled({ activeMissionTimerFlags: [0, 0, 0, 0], env: {} }), false);
+  assert.equal(resolveEventTimersEnabled({ activeMissionTimerFlags: [1, 1], env: {} }), true);
+  assert.equal(resolveEventTimersEnabled({ env: { EVENT_TIMERS_ENABLED: 'false' } }), false);
+  assert.equal(resolveEventTimersEnabled({ env: { EVENT_TIMERS_ENABLED: 'true' } }), true);
+  assert.equal(isEffectiveMissionTimerEnabled(true, false), false);
+  assert.equal(isEffectiveMissionTimerEnabled(true, true), true);
+
+  // Fluxo ponta a ponta no repositório SQLite sem cronômetro (abertura -> iniciar -> idempotência -> recarregar -> bloqueio da próxima)
+  const flowDb = createCatalogMemoryDb();
+  seedDiaDoExInDb(flowDb);
+  flowDb.prepare(`
+    INSERT INTO participants (
+      id, name, nickname, email, password_hash, role, avatar, points,
+      ranking_position, completed_missions_count, visited_startups_json,
+      registered_at, status, show_nickname_in_public_ranking,
+      allow_activity_notifications, share_startup_interests, is_current_session
+    ) VALUES ('p-flow', 'Participante Fluxo', 'Fluxo', 'fluxo@test.local', 'hash', 'PARTICIPANT', 'PF', 0, 1, 0, '[]', '30/11/2026', 'Ativo', 1, 1, 0, 0)
+  `).run();
+
+  const engine = createSqliteMissionEngineRepository(flowDb);
+  const beforeStart = await engine.getParticipantMissions('p-flow', at0929Brt);
+  const m1Before = beforeStart.find((m) => m.id === 'ms-diadoex-01')!;
+  const m2Before = beforeStart.find((m) => m.id === 'ms-diadoex-02')!;
+  assert.equal(m1Before.status, 'Disponível', 'Abrir a tela NÃO pode iniciar automaticamente a missão');
+  assert.equal(m1Before.startedAtMs, null);
+  assert.equal(m1Before.durationSeconds, 0);
+  assert.equal(m2Before.status, 'Bloqueada', 'Missão 2 deve permanecer bloqueada');
+
+  // Tentar iniciar missão bloqueada -> 403 MISSION_LOCKED
+  const startBlocked = await engine.startMissionForParticipant('p-flow', 'ms-diadoex-02', at0929Brt);
+  assert.equal(startBlocked.ok, false);
+  assert.equal(startBlocked.httpStatus, 403);
+
+  // Clicar em "Iniciar missão" -> persiste 'Em andamento' sem iniciar timer
+  const startRes1 = await engine.startMissionForParticipant('p-flow', 'ms-diadoex-01', at0929Brt);
+  assert.equal(startRes1.ok, true);
+  assert.equal(startRes1.data?.status, 'Em andamento');
+  assert.equal(startRes1.data?.startedAtMs, null);
+  assert.equal(startRes1.data?.durationSeconds, 0);
+  assert.equal(startRes1.data?.potentialSpeedBonus, 0);
+
+  // Clique repetido -> idempotente (200 OK, sem erro, sem timer, sem duplicar pontos)
+  const startRes2 = await engine.startMissionForParticipant('p-flow', 'ms-diadoex-01', at0929Brt + 1000);
+  assert.equal(startRes2.ok, true);
+  assert.equal(startRes2.data?.status, 'Em andamento');
+  assert.equal(startRes2.data?.startedAtMs, null);
+
+  // Simula recarregamento da página -> preserva 'Em andamento' na Missão 1 e 'Bloqueada' na Missão 2
+  const afterReload = await engine.getParticipantMissions('p-flow', at0929Brt + 5000);
+  const m1Reload = afterReload.find((m) => m.id === 'ms-diadoex-01')!;
+  const m2Reload = afterReload.find((m) => m.id === 'ms-diadoex-02')!;
+  assert.equal(m1Reload.status, 'Em andamento');
+  assert.equal(m1Reload.startedAtMs, null);
+  assert.equal(m1Reload.durationSeconds, 0);
+  assert.equal(m1Reload.potentialSpeedBonus, 0);
+  assert.equal(m2Reload.status, 'Bloqueada');
+
+  // Conclusão da Missão 1 -> libera Missão 2 em 'Disponível' (NÃO 'Em andamento') e bônus de velocidade = 0
+  const comp1 = await engine.completeSequentialMission({
+    participantId: 'p-flow',
+    missionId: 'ms-diadoex-01',
+    sourceType: 'Missão',
+    nowMs: at0929Brt + 10000,
+  });
+  assert.equal(comp1.ok, true);
+  if (comp1.ok) {
+    assert.equal(comp1.speedBonusAwarded, 0);
+  }
+
+  const afterComp1 = await engine.getParticipantMissions('p-flow', at0929Brt + 11000);
+  const m1Done = afterComp1.find((m) => m.id === 'ms-diadoex-01')!;
+  const m2Next = afterComp1.find((m) => m.id === 'ms-diadoex-02')!;
+  assert.equal(m1Done.status, 'Concluída');
+  assert.equal(m2Next.status, 'Disponível', 'Próxima missão deve abrir em Disponível (explicação + botão iniciar)');
+  assert.equal(canRenderInlineEvidenceControls(m2Next, false, at0929Brt + 11000), false);
+
+  // Tentar reiniciar missão já concluída -> 409 ALREADY_COMPLETED
+  const restartDone = await engine.startMissionForParticipant('p-flow', 'ms-diadoex-01', at0929Brt + 12000);
+  assert.equal(restartDone.ok, false);
+  assert.equal(restartDone.httpStatus, 409);
+
+  flowDb.close();
+  console.log('PASS 9: Fluxo sequencial guiado (Disponível -> Iniciar -> Em andamento -> Concluir -> Próxima em Disponível) sem cronômetro validado ponta a ponta');
 }
 
 // 14. Verificação de integridade do banco histórico (desafio_global.sqlite 100% intacto)

@@ -31,10 +31,10 @@ function loadEnvFileIfExists(envPath = resolveDefaultEnvPath()) {
 loadEnvFileIfExists();
 
 // server/index.ts
-import express from "express";
+import express2 from "express";
 import cors from "cors";
-import crypto3 from "node:crypto";
-import fs4 from "node:fs";
+import crypto7 from "node:crypto";
+import fs6 from "node:fs";
 import path5 from "node:path";
 import { fileURLToPath as fileURLToPath5 } from "node:url";
 import zlib from "node:zlib";
@@ -112,9 +112,69 @@ var VALID_BRAZILIAN_DDDS = /* @__PURE__ */ new Set([
 
 // server/db/database.ts
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
-import fs3 from "node:fs";
+import fs4 from "node:fs";
 import path4 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
+
+// server/db/dbDriver.ts
+var DEFAULT_DB_DRIVER = "sqlite";
+var ALLOWED_DB_DRIVERS = /* @__PURE__ */ new Set(["sqlite", "postgres"]);
+function resolveDbDriver(env = process.env) {
+  const raw = env.DB_DRIVER;
+  if (raw === void 0 || raw === null || raw.trim() === "") {
+    return DEFAULT_DB_DRIVER;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (ALLOWED_DB_DRIVERS.has(normalized)) {
+    return normalized;
+  }
+  const err = new Error(
+    `[DB_DRIVER] Valor inv\xE1lido "${raw}". Valores suportados: "sqlite" (padr\xE3o) ou "postgres".`
+  );
+  err.code = "INVALID_DB_DRIVER";
+  throw err;
+}
+function isSqliteDriver(env = process.env) {
+  return resolveDbDriver(env) === "sqlite";
+}
+function isPostgresDriver(env = process.env) {
+  return resolveDbDriver(env) === "postgres";
+}
+
+// server/domain/eventTimerConfig.ts
+function parseBooleanFlag(raw) {
+  if (raw === null || raw === void 0) return null;
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return raw !== 0;
+  const normalized = String(raw).trim().toLowerCase();
+  if (!normalized) return null;
+  if (["true", "1", "yes", "on"].includes(normalized)) return true;
+  if (["false", "0", "no", "off"].includes(normalized)) return false;
+  return null;
+}
+function resolveEventTimersEnabled(options = {}) {
+  const envFlag = parseBooleanFlag((options.env ?? process.env).EVENT_TIMERS_ENABLED);
+  if (envFlag !== null) {
+    return envFlag;
+  }
+  const rowFlag = parseBooleanFlag(options.eventSettingsRow?.timers_enabled);
+  if (rowFlag !== null) {
+    return rowFlag;
+  }
+  if (options.activeMissionTimerFlags && options.activeMissionTimerFlags.length > 0) {
+    const anyMissionTimed = options.activeMissionTimerFlags.some((flag) => {
+      const parsed = parseBooleanFlag(flag);
+      return parsed === null ? true : parsed;
+    });
+    return anyMissionTimed;
+  }
+  return true;
+}
+function isEffectiveMissionTimerEnabled(missionTimerEnabled, eventTimersEnabled) {
+  if (!eventTimersEnabled) return false;
+  const parsed = parseBooleanFlag(missionTimerEnabled);
+  return parsed === null ? true : parsed;
+}
 
 // src/mocks/mockData.ts
 var initialEventSettings = {
@@ -451,9 +511,242 @@ var initialGovernancePlans = Array.from({ length: 12 }, (_, idx) => {
   };
 });
 
-// server/security/auth.ts
+// server/db/pgClient.ts
+import fs2 from "node:fs";
+import { Pool } from "pg";
+function resolvePgSslConfig(env = process.env) {
+  const mode = (env.DATABASE_SSL || "require").trim().toLowerCase();
+  if (mode === "disable" || mode === "false" || mode === "off") {
+    return false;
+  }
+  const rejectUnauthorized = (env.DATABASE_SSL_REJECT_UNAUTHORIZED || "true").trim().toLowerCase() !== "false";
+  const sslOptions = {
+    rejectUnauthorized
+  };
+  const rawCa = env.DATABASE_SSL_CA?.trim();
+  const rawCaBase64 = env.DATABASE_SSL_CA_BASE64?.trim();
+  if (rawCa) {
+    if (rawCa.includes("-----BEGIN CERTIFICATE-----")) {
+      sslOptions.ca = rawCa.replace(/\\n/g, "\n");
+    } else if (fs2.existsSync(rawCa)) {
+      sslOptions.ca = fs2.readFileSync(rawCa, "utf-8");
+    } else {
+      throw new Error(
+        `DATABASE_SSL_CA configurado com caminho inexistente ou PEM inv\xE1lido: "${rawCa}".`
+      );
+    }
+  } else if (rawCaBase64) {
+    const decoded = Buffer.from(rawCaBase64, "base64").toString("utf-8").trim();
+    if (!decoded.includes("-----BEGIN CERTIFICATE-----")) {
+      throw new Error(
+        "DATABASE_SSL_CA_BASE64 inv\xE1lido: o conte\xFAdo decodificado n\xE3o cont\xE9m um certificado PEM."
+      );
+    }
+    sslOptions.ca = decoded;
+  }
+  return sslOptions;
+}
+function parsePositiveInt(raw, fallback, min, max) {
+  if (!raw || raw.trim() === "") return fallback;
+  const parsed = Math.trunc(Number(raw));
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+function createPgPoolConfig(env = process.env) {
+  const connectionString = env.DATABASE_URL?.trim();
+  if (!connectionString) {
+    throw new Error(
+      "DATABASE_URL n\xE3o configurada. Defina a string de conex\xE3o do PostgreSQL (Session Pooler) nas vari\xE1veis de ambiente."
+    );
+  }
+  return {
+    connectionString,
+    ssl: resolvePgSslConfig(env),
+    max: parsePositiveInt(env.PG_POOL_MAX, 5, 1, 50),
+    idleTimeoutMillis: parsePositiveInt(env.PG_IDLE_TIMEOUT_MS, 3e4, 1e3, 3e5),
+    connectionTimeoutMillis: parsePositiveInt(env.PG_CONNECTION_TIMEOUT_MS, 1e4, 1e3, 6e4),
+    allowExitOnIdle: false
+  };
+}
+var sharedPool = null;
+function createPgPool(env = process.env) {
+  const pool = new Pool(createPgPoolConfig(env));
+  pool.on("error", (err) => {
+    console.error("[PostgreSQL] Erro inesperado em conex\xE3o ociosa do pool:", err.message);
+  });
+  return pool;
+}
+function getPgPool(env = process.env) {
+  if (!sharedPool) {
+    sharedPool = createPgPool(env);
+  }
+  return sharedPool;
+}
+async function checkPgHealth(pool = getPgPool()) {
+  const startedAt = Date.now();
+  const { rows } = await pool.query(
+    `SELECT current_database() AS db, to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS now`
+  );
+  const row = rows[0];
+  return {
+    ok: true,
+    database: row?.db || "unknown",
+    serverTimeIso: row?.now || (/* @__PURE__ */ new Date()).toISOString(),
+    latencyMs: Date.now() - startedAt
+  };
+}
+async function closePgPoolGracefully() {
+  if (!sharedPool) {
+    return { closed: true };
+  }
+  const poolToClose = sharedPool;
+  sharedPool = null;
+  try {
+    await poolToClose.end();
+    return { closed: true };
+  } catch (err) {
+    console.error("[PostgreSQL] Erro ao encerrar pool PostgreSQL:", err);
+    return { closed: false };
+  }
+}
+
+// server/db/pgHelpers.ts
+var PG_ERROR_CODE_UNIQUE_VIOLATION = "23505";
+var PG_ERROR_CODE_FK_VIOLATION = "23503";
+async function withPgTransaction(pool, fn, options = {}) {
+  const client = await pool.connect();
+  let transactionStarted = false;
+  try {
+    const clauses = [];
+    if (options.isolationLevel) {
+      clauses.push(`ISOLATION LEVEL ${options.isolationLevel}`);
+    }
+    if (options.readOnly) {
+      clauses.push("READ ONLY");
+    }
+    const beginSql = clauses.length > 0 ? `BEGIN ${clauses.join(" ")}` : "BEGIN";
+    await client.query(beginSql);
+    transactionStarted = true;
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    if (transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+      }
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+function parseJsonField(value, fallback) {
+  if (value === null || value === void 0) {
+    return fallback;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return fallback;
+    }
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return fallback;
+    }
+  }
+  if (typeof value === "object") {
+    return value;
+  }
+  return fallback;
+}
+function toSafeNumber(value, fallback = 0) {
+  if (value === null || value === void 0) {
+    return fallback;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  if (typeof value === "bigint") {
+    const converted = Number(value);
+    return Number.isFinite(converted) ? converted : fallback;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return fallback;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
+}
+function toBool(value, fallback = false) {
+  if (value === null || value === void 0) {
+    return fallback;
+  }
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value !== 0 : fallback;
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true" || normalized === "1" || normalized === "t" || normalized === "yes") {
+      return true;
+    }
+    if (normalized === "false" || normalized === "0" || normalized === "f" || normalized === "no") {
+      return false;
+    }
+    return fallback;
+  }
+  return fallback;
+}
+function getPgErrorCode(err) {
+  if (!err || typeof err !== "object") {
+    return null;
+  }
+  const code = err.code;
+  return typeof code === "string" && code.trim() !== "" ? code.trim() : null;
+}
+function getPgErrorConstraint(err) {
+  if (!err || typeof err !== "object") {
+    return null;
+  }
+  const constraint = err.constraint;
+  return typeof constraint === "string" && constraint.trim() !== "" ? constraint.trim() : null;
+}
+function isPgUniqueViolation(err, constraintName) {
+  if (getPgErrorCode(err) !== PG_ERROR_CODE_UNIQUE_VIOLATION) {
+    return false;
+  }
+  if (constraintName !== void 0) {
+    return getPgErrorConstraint(err) === constraintName;
+  }
+  return true;
+}
+function isPgFkViolation(err, constraintName) {
+  if (getPgErrorCode(err) !== PG_ERROR_CODE_FK_VIOLATION) {
+    return false;
+  }
+  if (constraintName !== void 0) {
+    return getPgErrorConstraint(err) === constraintName;
+  }
+  return true;
+}
+
+// server/security/authCrypto.ts
 import crypto from "node:crypto";
-var SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS) || 8 * 60 * 60 * 1e3;
+var DEFAULT_SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS) || 8 * 60 * 60 * 1e3;
+function normalizeUserRole(rawRole) {
+  const upper = String(rawRole || "PARTICIPANT").toUpperCase();
+  if (upper === "ADMIN") return "ADMIN";
+  if (upper === "STARTUP") return "STARTUP";
+  return "PARTICIPANT";
+}
 function hashPassword(plainPassword) {
   const salt = crypto.randomBytes(16).toString("hex");
   const derivedKey = crypto.scryptSync(plainPassword, salt, 64).toString("hex");
@@ -474,23 +767,479 @@ function verifyPassword(plainPassword, storedHash) {
 function hashSessionToken(rawToken) {
   return crypto.createHash("sha256").update(rawToken).digest("hex");
 }
-function createSessionInDb(params) {
-  const rawToken = crypto.randomBytes(32).toString("hex");
-  const tokenHash = hashSessionToken(rawToken);
-  const now = Date.now();
-  const expiresAt = now + SESSION_TTL_MS;
-  db.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?").run(now);
-  db.prepare(`
-    INSERT INTO auth_sessions (token_hash, user_id, user_email, role, created_at, expires_at, revoked)
-    VALUES (?, ?, ?, ?, ?, ?, 0)
-  `).run(tokenHash, params.userId, params.email, params.role, now, expiresAt);
-  return { token: rawToken, expiresAt };
+function generateRawSessionToken() {
+  return crypto.randomBytes(32).toString("hex");
 }
-function revokeSessionTokenInDb(rawToken) {
-  const tokenHash = hashSessionToken(rawToken);
-  const result = db.prepare("UPDATE auth_sessions SET revoked = 1 WHERE token_hash = ?").run(tokenHash);
-  return Number(result.changes) > 0;
+
+// server/repositories/auth/authRepository.types.ts
+var MIN_PASSWORD_LENGTH = 8;
+
+// server/repositories/auth/authRepository.pg.ts
+var VALID_SCHEMA_REGEX = /^[a-z_][a-z0-9_]*$/;
+function validateOptionalSchema(schemaName) {
+  if (!schemaName) return void 0;
+  if (!VALID_SCHEMA_REGEX.test(schemaName)) {
+    throw new Error(`INVALID_PG_SCHEMA_NAME: "${schemaName}"`);
+  }
+  return schemaName;
 }
+function mapPgParticipantRow(row) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    nickname: String(row.nickname),
+    email: String(row.email),
+    phone: row.phone ? String(row.phone) : null,
+    role: normalizeUserRole(row.role),
+    startupId: row.startup_id ? String(row.startup_id) : null,
+    avatar: String(row.avatar),
+    points: toSafeNumber(row.points, 0),
+    rankingPosition: toSafeNumber(row.ranking_position, 0),
+    completedMissionsCount: toSafeNumber(row.completed_missions_count, 0),
+    visitedStartupsIds: parseJsonField(row.visited_startups_json, []),
+    registeredAt: String(row.registered_at),
+    status: row.status,
+    disqualifiedAt: row.disqualified_at ? String(row.disqualified_at) : null,
+    disqualifiedBy: row.disqualified_by ? String(row.disqualified_by) : null,
+    disqualificationReason: row.disqualification_reason ? String(row.disqualification_reason) : null,
+    privacyPreferences: {
+      showNicknameInPublicRanking: toBool(row.show_nickname_in_public_ranking, true),
+      allowActivityNotifications: toBool(row.allow_activity_notifications, true),
+      shareStartupInterests: toBool(row.share_startup_interests, false)
+    },
+    imagePublicityConsent: toBool(row.image_publicity_consent, false),
+    imagePublicityConsentUpdatedAt: row.image_publicity_consent_updated_at ? String(row.image_publicity_consent_updated_at) : null,
+    imagePublicityConsentVersion: row.image_publicity_consent_version ? String(row.image_publicity_consent_version) : null,
+    privacyNoticeAccepted: toBool(row.privacy_notice_accepted, false),
+    privacyNoticeAcceptedAt: row.privacy_notice_accepted_at ? String(row.privacy_notice_accepted_at) : null,
+    privacyNoticeVersion: row.privacy_notice_version ? String(row.privacy_notice_version) : null
+  };
+}
+function toPgAuthUserRecord(row) {
+  const participant = mapPgParticipantRow(row);
+  return {
+    id: participant.id,
+    email: participant.email,
+    name: participant.name,
+    role: participant.role || "PARTICIPANT",
+    status: String(row.status || ""),
+    passwordHash: String(row.password_hash || ""),
+    participant
+  };
+}
+function createPgAuthRepository(pool, options = {}) {
+  const schemaName = validateOptionalSchema(options.schemaName);
+  async function runTx(fn, txOptions) {
+    return withPgTransaction(
+      pool,
+      async (client) => {
+        if (schemaName) {
+          await client.query(`SET LOCAL search_path TO "${schemaName}"`);
+        }
+        return fn(client);
+      },
+      txOptions
+    );
+  }
+  async function runQuery(sql, values, readOnly = false) {
+    if (schemaName) {
+      return runTx((client) => client.query(sql, values), { readOnly });
+    }
+    return pool.query(sql, values);
+  }
+  return {
+    driver: "postgres",
+    async createSession(params) {
+      const rawToken = generateRawSessionToken();
+      const tokenHash = hashSessionToken(rawToken);
+      const now = params.nowMs ?? Date.now();
+      const ttl = params.ttlMs ?? DEFAULT_SESSION_TTL_MS;
+      const expiresAt = now + ttl;
+      await runTx(async (client) => {
+        await client.query("DELETE FROM auth_sessions WHERE expires_at <= $1", [now]);
+        await client.query(
+          `
+            INSERT INTO auth_sessions (
+              token_hash, user_id, user_email, role, created_at, expires_at, revoked
+            ) VALUES ($1, $2, $3, $4, $5, $6, FALSE)
+          `,
+          [tokenHash, params.userId, params.email, params.role, now, expiresAt]
+        );
+      });
+      return { token: rawToken, expiresAt };
+    },
+    async resolveSessionByRawToken(rawToken, nowMs) {
+      if (!rawToken) return null;
+      const tokenHash = hashSessionToken(rawToken);
+      const now = nowMs ?? Date.now();
+      const { rows } = await runQuery(
+        `
+          SELECT
+            s.token_hash,
+            s.user_id,
+            s.expires_at,
+            s.revoked,
+            p.email,
+            p.name,
+            p.role,
+            p.status
+          FROM auth_sessions s
+          INNER JOIN participants p ON p.id = s.user_id
+          WHERE s.token_hash = $1
+          LIMIT 1
+        `,
+        [tokenHash],
+        true
+      );
+      const row = rows[0];
+      if (!row) return null;
+      if (toBool(row.revoked, false)) return null;
+      const expiresAt = toSafeNumber(row.expires_at, 0);
+      if (expiresAt <= now) {
+        await runQuery("UPDATE auth_sessions SET revoked = TRUE WHERE token_hash = $1", [
+          tokenHash
+        ]);
+        return null;
+      }
+      if (String(row.status) === "Inativo") return null;
+      return {
+        tokenHash: String(row.token_hash),
+        userId: String(row.user_id),
+        email: String(row.email),
+        name: String(row.name),
+        role: normalizeUserRole(row.role),
+        expiresAt
+      };
+    },
+    async revokeSessionByRawToken(rawToken) {
+      if (!rawToken) return false;
+      const tokenHash = hashSessionToken(rawToken);
+      const result = await runQuery(
+        "UPDATE auth_sessions SET revoked = TRUE WHERE token_hash = $1",
+        [tokenHash]
+      );
+      return toSafeNumber(result.rowCount, 0) > 0;
+    },
+    async revokeAllSessionsForUser(userId) {
+      const result = await runQuery(
+        "UPDATE auth_sessions SET revoked = TRUE WHERE user_id = $1",
+        [userId]
+      );
+      return toSafeNumber(result.rowCount, 0);
+    },
+    async clearLegacyCurrentSessionFlag() {
+      await runQuery(
+        "UPDATE participants SET is_current_session = FALSE WHERE is_current_session = TRUE"
+      );
+    },
+    async findUserForAuthByEmail(cleanEmail) {
+      const normalized = cleanEmail.trim().toLowerCase();
+      if (!normalized) return null;
+      const { rows } = await runQuery(
+        "SELECT * FROM participants WHERE LOWER(email) = $1 LIMIT 1",
+        [normalized],
+        true
+      );
+      return rows[0] ? toPgAuthUserRecord(rows[0]) : null;
+    },
+    async findUserForAuthById(userId) {
+      const { rows } = await runQuery(
+        "SELECT * FROM participants WHERE id = $1 LIMIT 1",
+        [userId],
+        true
+      );
+      return rows[0] ? toPgAuthUserRecord(rows[0]) : null;
+    },
+    async hasAdminAccount() {
+      const { rows } = await runQuery(
+        "SELECT COUNT(*) AS total FROM participants WHERE UPPER(role) = 'ADMIN'",
+        [],
+        true
+      );
+      return toSafeNumber(rows[0]?.total, 0) > 0;
+    },
+    async countOtherActiveAdmins(excludeUserId) {
+      const { rows } = await runQuery(
+        "SELECT COUNT(*) AS cnt FROM participants WHERE UPPER(role) = 'ADMIN' AND status = 'Ativo' AND id != $1",
+        [excludeUserId],
+        true
+      );
+      return toSafeNumber(rows[0]?.cnt, 0);
+    },
+    async resetParticipantPassword(params) {
+      const minLen = params.minPasswordLength ?? MIN_PASSWORD_LENGTH;
+      const newPassword = typeof params.newPassword === "string" ? params.newPassword : "";
+      const confirmPassword = typeof params.confirmPassword === "string" ? params.confirmPassword : "";
+      if (!newPassword || newPassword.length < minLen) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "WEAK_PASSWORD",
+          error: `A nova senha deve conter pelo menos ${minLen} caracteres.`
+        };
+      }
+      if (newPassword !== confirmPassword) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "PASSWORD_MISMATCH",
+          error: "A nova senha e a confirma\xE7\xE3o n\xE3o coincidem."
+        };
+      }
+      const nextPasswordHash = hashPassword(newPassword);
+      const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const txResult = await runTx(async (client) => {
+        const targetRes = await client.query(
+          "SELECT id, role FROM participants WHERE id = $1 FOR UPDATE",
+          [params.participantId]
+        );
+        const targetRow = targetRes.rows[0];
+        if (!targetRow) {
+          return {
+            ok: false,
+            httpStatus: 404,
+            code: "PARTICIPANT_NOT_FOUND",
+            error: "Participante n\xE3o encontrado."
+          };
+        }
+        if (String(targetRow.role || "").toUpperCase() !== "PARTICIPANT") {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "ADMIN_PASSWORD_RESET_FORBIDDEN",
+            error: "Opera\xE7\xE3o negada: n\xE3o \xE9 permitido redefinir senha de contas administrativas por este endpoint."
+          };
+        }
+        const updateRes = await client.query(
+          "UPDATE participants SET password_hash = $1 WHERE id = $2 AND UPPER(role) = 'PARTICIPANT'",
+          [nextPasswordHash, targetRow.id]
+        );
+        if (toSafeNumber(updateRes.rowCount, 0) !== 1) {
+          throw new Error("PARTICIPANT_PASSWORD_UPDATE_FAILED");
+        }
+        const revokeRes = await client.query(
+          "UPDATE auth_sessions SET revoked = TRUE WHERE user_id = $1",
+          [targetRow.id]
+        );
+        const sessionsRevoked = toSafeNumber(revokeRes.rowCount, 0);
+        return {
+          ok: true,
+          httpStatus: 200,
+          participantId: targetRow.id,
+          sessionsRevoked,
+          updatedAt,
+          message: "Senha do participante redefinida com sucesso e sess\xF5es anteriores revogadas."
+        };
+      });
+      if (txResult.ok) {
+        console.log(
+          `[AdminAudit] Redefini\xE7\xE3o administrativa de senha executada: adminId=${params.adminId} targetParticipantId=${txResult.participantId} sessionsRevoked=${txResult.sessionsRevoked} timestamp=${txResult.updatedAt}`
+        );
+      }
+      return txResult;
+    }
+  };
+}
+
+// server/repositories/auth/authRepository.sqlite.ts
+function toAuthUserRecord(row) {
+  const participant = mapParticipantRow(row);
+  return {
+    id: participant.id,
+    email: participant.email,
+    name: participant.name,
+    role: normalizeUserRole(row.role),
+    status: String(row.status || ""),
+    passwordHash: String(row.password_hash || ""),
+    participant
+  };
+}
+function createSqliteAuthRepository(targetDb = db) {
+  return {
+    driver: "sqlite",
+    async createSession(params) {
+      const rawToken = generateRawSessionToken();
+      const tokenHash = hashSessionToken(rawToken);
+      const now = params.nowMs ?? Date.now();
+      const ttl = params.ttlMs ?? DEFAULT_SESSION_TTL_MS;
+      const expiresAt = now + ttl;
+      targetDb.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?").run(now);
+      targetDb.prepare(`
+          INSERT INTO auth_sessions (token_hash, user_id, user_email, role, created_at, expires_at, revoked)
+          VALUES (?, ?, ?, ?, ?, ?, 0)
+        `).run(tokenHash, params.userId, params.email, params.role, now, expiresAt);
+      return { token: rawToken, expiresAt };
+    },
+    async resolveSessionByRawToken(rawToken, nowMs) {
+      if (!rawToken) return null;
+      const tokenHash = hashSessionToken(rawToken);
+      const now = nowMs ?? Date.now();
+      const row = targetDb.prepare(`
+          SELECT
+            s.token_hash,
+            s.user_id,
+            s.expires_at,
+            s.revoked,
+            p.email,
+            p.name,
+            p.role,
+            p.status
+          FROM auth_sessions s
+          INNER JOIN participants p ON p.id = s.user_id
+          WHERE s.token_hash = ?
+          LIMIT 1
+        `).get(tokenHash);
+      if (!row) return null;
+      if (Boolean(row.revoked)) return null;
+      if (Number(row.expires_at) <= now) {
+        targetDb.prepare("UPDATE auth_sessions SET revoked = 1 WHERE token_hash = ?").run(tokenHash);
+        return null;
+      }
+      if (String(row.status) === "Inativo") return null;
+      return {
+        tokenHash: String(row.token_hash),
+        userId: String(row.user_id),
+        email: String(row.email),
+        name: String(row.name),
+        role: normalizeUserRole(row.role),
+        expiresAt: Number(row.expires_at)
+      };
+    },
+    async revokeSessionByRawToken(rawToken) {
+      if (!rawToken) return false;
+      const tokenHash = hashSessionToken(rawToken);
+      const result = targetDb.prepare("UPDATE auth_sessions SET revoked = 1 WHERE token_hash = ?").run(tokenHash);
+      return Number(result.changes) > 0;
+    },
+    async revokeAllSessionsForUser(userId) {
+      const result = targetDb.prepare("UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?").run(userId);
+      return Number(result.changes || 0);
+    },
+    async clearLegacyCurrentSessionFlag() {
+      targetDb.prepare("UPDATE participants SET is_current_session = 0").run();
+    },
+    async findUserForAuthByEmail(cleanEmail) {
+      const normalized = cleanEmail.trim().toLowerCase();
+      if (!normalized) return null;
+      const row = targetDb.prepare("SELECT * FROM participants WHERE LOWER(email) = ? LIMIT 1").get(normalized);
+      return row ? toAuthUserRecord(row) : null;
+    },
+    async findUserForAuthById(userId) {
+      const row = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(userId);
+      return row ? toAuthUserRecord(row) : null;
+    },
+    async hasAdminAccount() {
+      const row = targetDb.prepare("SELECT COUNT(*) as total FROM participants WHERE UPPER(role) = 'ADMIN'").get();
+      return Number(row?.total || 0) > 0;
+    },
+    async countOtherActiveAdmins(excludeUserId) {
+      const row = targetDb.prepare(
+        "SELECT COUNT(*) AS cnt FROM participants WHERE UPPER(role) = 'ADMIN' AND status = 'Ativo' AND id != ?"
+      ).get(excludeUserId);
+      return Number(row?.cnt || 0);
+    },
+    async resetParticipantPassword(params) {
+      const minLen = params.minPasswordLength ?? MIN_PASSWORD_LENGTH;
+      const newPassword = typeof params.newPassword === "string" ? params.newPassword : "";
+      const confirmPassword = typeof params.confirmPassword === "string" ? params.confirmPassword : "";
+      if (!newPassword || newPassword.length < minLen) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "WEAK_PASSWORD",
+          error: `A nova senha deve conter pelo menos ${minLen} caracteres.`
+        };
+      }
+      if (newPassword !== confirmPassword) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "PASSWORD_MISMATCH",
+          error: "A nova senha e a confirma\xE7\xE3o n\xE3o coincidem."
+        };
+      }
+      const targetRow = targetDb.prepare("SELECT id, role FROM participants WHERE id = ? LIMIT 1").get(params.participantId);
+      if (!targetRow) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: "PARTICIPANT_NOT_FOUND",
+          error: "Participante n\xE3o encontrado."
+        };
+      }
+      if (String(targetRow.role || "").toUpperCase() !== "PARTICIPANT") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "ADMIN_PASSWORD_RESET_FORBIDDEN",
+          error: "Opera\xE7\xE3o negada: n\xE3o \xE9 permitido redefinir senha de contas administrativas por este endpoint."
+        };
+      }
+      const nextPasswordHash = hashPassword(newPassword);
+      const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      let sessionsRevoked = 0;
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        const updateRes = targetDb.prepare(
+          "UPDATE participants SET password_hash = ? WHERE id = ? AND UPPER(role) = 'PARTICIPANT'"
+        ).run(nextPasswordHash, targetRow.id);
+        if (Number(updateRes.changes) !== 1) {
+          throw new Error("PARTICIPANT_PASSWORD_UPDATE_FAILED");
+        }
+        const revokeRes = targetDb.prepare("UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?").run(targetRow.id);
+        sessionsRevoked = Number(revokeRes.changes || 0);
+        targetDb.exec("COMMIT;");
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+      console.log(
+        `[AdminAudit] Redefini\xE7\xE3o administrativa de senha executada: adminId=${params.adminId} targetParticipantId=${targetRow.id} sessionsRevoked=${sessionsRevoked} timestamp=${updatedAt}`
+      );
+      return {
+        ok: true,
+        httpStatus: 200,
+        participantId: targetRow.id,
+        sessionsRevoked,
+        updatedAt,
+        message: "Senha do participante redefinida com sucesso e sess\xF5es anteriores revogadas."
+      };
+    }
+  };
+}
+
+// server/repositories/auth/authRepository.ts
+var cachedSqliteRepo = null;
+var cachedPgRepo = null;
+function getAuthRepository(env = process.env) {
+  const driver = resolveDbDriver(env);
+  if (driver === "postgres") {
+    if (!cachedPgRepo) {
+      cachedPgRepo = createPgAuthRepository(getPgPool(env));
+    }
+    return cachedPgRepo;
+  }
+  if (!cachedSqliteRepo) {
+    cachedSqliteRepo = createSqliteAuthRepository();
+  }
+  return cachedSqliteRepo;
+}
+
+// server/http/asyncHandler.ts
+function asyncHandler(fn) {
+  return function expressAsyncWrapper(req, res, next) {
+    try {
+      Promise.resolve(fn(req, res, next)).catch(next);
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+// server/security/authMiddlewares.ts
 function extractBearerToken(req) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -499,101 +1248,80 @@ function extractBearerToken(req) {
   const token = authHeader.slice(7).trim();
   return token.length > 0 ? token : null;
 }
-function resolveSessionFromRequest(req) {
+async function resolveSessionWithRepo(req, repo) {
   const rawToken = extractBearerToken(req);
   if (!rawToken) return null;
-  const tokenHash = hashSessionToken(rawToken);
-  const now = Date.now();
-  const row = db.prepare(`
-      SELECT
-        s.token_hash,
-        s.user_id,
-        s.expires_at,
-        s.revoked,
-        p.email,
-        p.name,
-        p.role,
-        p.status
-      FROM auth_sessions s
-      INNER JOIN participants p ON p.id = s.user_id
-      WHERE s.token_hash = ?
-      LIMIT 1
-    `).get(tokenHash);
-  if (!row) return null;
-  if (Boolean(row.revoked)) return null;
-  if (Number(row.expires_at) <= now) {
-    db.prepare("UPDATE auth_sessions SET revoked = 1 WHERE token_hash = ?").run(tokenHash);
-    return null;
-  }
-  if (String(row.status) === "Inativo") return null;
-  const rawRole = String(row.role || "PARTICIPANT").toUpperCase();
-  const normalizedRole = rawRole === "ADMIN" ? "ADMIN" : rawRole === "STARTUP" ? "STARTUP" : "PARTICIPANT";
-  return {
-    tokenHash: String(row.token_hash),
-    userId: String(row.user_id),
-    email: String(row.email),
-    name: String(row.name),
-    role: normalizedRole,
-    expiresAt: Number(row.expires_at)
-  };
+  return repo.resolveSessionByRawToken(rawToken);
 }
-function requireAuth(req, res, next) {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({
-      error: "N\xE3o autenticado. Fa\xE7a login para acessar este recurso.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  req.authSession = session;
-  next();
+function createAuthMiddlewares(resolveRepo) {
+  const requireAuth2 = asyncHandler(async (req, res, next) => {
+    const session = await resolveSessionWithRepo(req, resolveRepo());
+    if (!session) {
+      res.status(401).json({
+        error: "N\xE3o autenticado. Fa\xE7a login para acessar este recurso.",
+        code: "AUTH_REQUIRED"
+      });
+      return;
+    }
+    req.authSession = session;
+    next();
+  });
+  const requireParticipant2 = asyncHandler(async (req, res, next) => {
+    const session = await resolveSessionWithRepo(req, resolveRepo());
+    if (!session) {
+      res.status(401).json({
+        error: "N\xE3o autenticado. Fa\xE7a login como participante para acessar este recurso.",
+        code: "AUTH_REQUIRED"
+      });
+      return;
+    }
+    if (session.role !== "PARTICIPANT") {
+      res.status(403).json({
+        error: "Acesso negado (HTTP 403): opera\xE7\xE3o exclusiva de participantes autenticados.",
+        code: "PARTICIPANT_ROLE_REQUIRED"
+      });
+      return;
+    }
+    req.authSession = session;
+    next();
+  });
+  const requireAdmin2 = asyncHandler(async (req, res, next) => {
+    const session = await resolveSessionWithRepo(req, resolveRepo());
+    if (!session) {
+      res.status(401).json({
+        error: "Acesso restrito. Autentica\xE7\xE3o administrativa obrigat\xF3ria.",
+        code: "ADMIN_AUTH_REQUIRED"
+      });
+      return;
+    }
+    if (session.role !== "ADMIN") {
+      res.status(403).json({
+        error: "Acesso negado (HTTP 403): sua conta possui perfil PARTICIPANT e n\xE3o tem permiss\xE3o para executar opera\xE7\xF5es administrativas.",
+        code: "FORBIDDEN_ADMIN_ONLY"
+      });
+      return;
+    }
+    req.authSession = session;
+    next();
+  });
+  return { requireAuth: requireAuth2, requireParticipant: requireParticipant2, requireAdmin: requireAdmin2 };
 }
-function requireParticipant(req, res, next) {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({
-      error: "N\xE3o autenticado. Fa\xE7a login como participante para acessar este recurso.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  if (session.role !== "PARTICIPANT") {
-    res.status(403).json({
-      error: "Acesso negado (HTTP 403): opera\xE7\xE3o exclusiva de participantes autenticados.",
-      code: "PARTICIPANT_ROLE_REQUIRED"
-    });
-    return;
-  }
-  req.authSession = session;
-  next();
+
+// server/security/auth.ts
+function createAuthMiddlewares2(resolveRepo = () => getAuthRepository()) {
+  return createAuthMiddlewares(resolveRepo);
 }
-function requireAdmin(req, res, next) {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({
-      error: "Acesso restrito. Autentica\xE7\xE3o administrativa obrigat\xF3ria.",
-      code: "ADMIN_AUTH_REQUIRED"
-    });
-    return;
-  }
-  if (session.role !== "ADMIN") {
-    res.status(403).json({
-      error: "Acesso negado (HTTP 403): sua conta possui perfil PARTICIPANT e n\xE3o tem permiss\xE3o para executar opera\xE7\xF5es administrativas.",
-      code: "FORBIDDEN_ADMIN_ONLY"
-    });
-    return;
-  }
-  req.authSession = session;
-  next();
-}
+var defaultMiddlewares = createAuthMiddlewares2();
+var requireAuth = defaultMiddlewares.requireAuth;
+var requireParticipant = defaultMiddlewares.requireParticipant;
+var requireAdmin = defaultMiddlewares.requireAdmin;
 
 // server/scripts/seedOfficialCatalog2026.ts
 import path2 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
-// server/db/circuitScoring.ts
+// server/domain/circuitScoringMath.ts
 var TOTAL_CIRCUIT_POINTS = 1e3;
 var TOTAL_UNLOCK_POINTS = 80;
 var TOTAL_COMPLETION_POINTS = 720;
@@ -657,6 +1385,8 @@ function distributeWeightedCircuitPoints(weights, options = {}) {
   }
   return result;
 }
+
+// server/db/circuitScoring.ts
 function getOfficialCircuitActivityCountInDb(database) {
   const query = `
     SELECT (
@@ -820,7 +1550,7 @@ function recalculateCircuitMissionPointsInDb(database) {
         dist.completionPoints,
         dist.maxSpeedBonus,
         dist.points,
-        row.id
+        String(row.id)
       );
       updatedMissions.push({
         id: String(row.id),
@@ -1649,12 +2379,12 @@ function getDailyRankingsFromDb(targetDb, options) {
 
 // server/db/evidenceStorage.ts
 import crypto2 from "node:crypto";
-import fs2 from "node:fs";
+import fs3 from "node:fs";
 import path3 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 var __filename2 = fileURLToPath3(import.meta.url);
 var __dirname = path3.dirname(__filename2);
-var DEFAULT_EVIDENCE_DIR = fs2.existsSync(path3.join(__dirname, "schema.sql")) ? path3.resolve(__dirname, "../storage/evidences") : fs2.existsSync(path3.join(__dirname, "server", "db", "schema.sql")) ? path3.resolve(__dirname, "server/storage/evidences") : path3.resolve(process.cwd(), "server/storage/evidences");
+var DEFAULT_EVIDENCE_DIR = fs3.existsSync(path3.join(__dirname, "schema.sql")) ? path3.resolve(__dirname, "../storage/evidences") : fs3.existsSync(path3.join(__dirname, "server", "db", "schema.sql")) ? path3.resolve(__dirname, "server/storage/evidences") : path3.resolve(process.cwd(), "server/storage/evidences");
 var EVIDENCE_STORAGE_DIR = process.env.DESAFIO_EVIDENCE_DIR ? path3.resolve(process.env.DESAFIO_EVIDENCE_DIR) : DEFAULT_EVIDENCE_DIR;
 var MAX_EVIDENCE_SIZE_BYTES = 5 * 1024 * 1024;
 var MAX_VIDEO_EVIDENCE_SIZE_BYTES = Number(
@@ -1979,19 +2709,19 @@ function validateAndDetectEvidenceFile(params) {
   };
 }
 function ensureEvidenceStorageDir(storageDir = EVIDENCE_STORAGE_DIR) {
-  fs2.mkdirSync(storageDir, { recursive: true });
+  fs3.mkdirSync(storageDir, { recursive: true });
 }
 function saveEvidenceFileToDisk(buffer, storedName, storageDir = EVIDENCE_STORAGE_DIR) {
   ensureEvidenceStorageDir(storageDir);
   const fullPath = resolveSafeEvidenceFilePath(storedName, storageDir);
-  fs2.writeFileSync(fullPath, buffer, { flag: "wx" });
+  fs3.writeFileSync(fullPath, buffer, { flag: "wx" });
   return fullPath;
 }
 function deleteEvidenceFileIfExists(storedName, storageDir = EVIDENCE_STORAGE_DIR) {
   try {
     const fullPath = resolveSafeEvidenceFilePath(storedName, storageDir);
-    if (fs2.existsSync(fullPath)) {
-      fs2.unlinkSync(fullPath);
+    if (fs3.existsSync(fullPath)) {
+      fs3.unlinkSync(fullPath);
     }
   } catch {
   }
@@ -2011,25 +2741,45 @@ function resolveSafeEvidenceFilePath(storedName, storageDir = EVIDENCE_STORAGE_D
 // server/db/database.ts
 var __filename3 = fileURLToPath4(import.meta.url);
 var __dirname2 = path4.dirname(__filename3);
-var DB_DIR = fs3.existsSync(path4.join(__dirname2, "schema.sql")) ? __dirname2 : fs3.existsSync(path4.join(__dirname2, "server", "db", "schema.sql")) ? path4.join(__dirname2, "server", "db") : path4.resolve(process.cwd(), "server/db");
+var DB_DIR = fs4.existsSync(path4.join(__dirname2, "schema.sql")) ? __dirname2 : fs4.existsSync(path4.join(__dirname2, "server", "db", "schema.sql")) ? path4.join(__dirname2, "server", "db") : path4.resolve(process.cwd(), "server/db");
 var DB_FILE_PATH = process.env.DESAFIO_DB_PATH ? path4.resolve(process.env.DESAFIO_DB_PATH) : path4.join(DB_DIR, "desafio_global.sqlite");
 var SCHEMA_FILE_PATH = path4.join(DB_DIR, "schema.sql");
-fs3.mkdirSync(path4.dirname(DB_FILE_PATH), { recursive: true });
-var db = new DatabaseSync2(DB_FILE_PATH);
+var sqliteInstance = null;
 var isDatabaseClosed = false;
+function getSqliteInstance() {
+  if (!sqliteInstance) {
+    if (isPostgresDriver(process.env)) {
+      throw new Error(
+        "[SQLite Guard] Tentativa bloqueada de abrir SQLite com DB_DRIVER=postgres ativo."
+      );
+    }
+    fs4.mkdirSync(path4.dirname(DB_FILE_PATH), { recursive: true });
+    sqliteInstance = new DatabaseSync2(DB_FILE_PATH);
+    isDatabaseClosed = false;
+  }
+  return sqliteInstance;
+}
+var db = new Proxy({}, {
+  get(_target, prop) {
+    const instance = getSqliteInstance();
+    const value = instance[prop];
+    return typeof value === "function" ? value.bind(instance) : value;
+  }
+});
 function closeDatabaseGracefully() {
-  if (isDatabaseClosed) {
+  if (!sqliteInstance || isDatabaseClosed) {
+    isDatabaseClosed = true;
     return { checkpointed: true, closed: true };
   }
   let checkpointed = false;
   try {
-    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    sqliteInstance.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     checkpointed = true;
   } catch (err) {
     console.error("[SQLite] Aviso ao executar wal_checkpoint(TRUNCATE) no encerramento:", err);
   }
   try {
-    db.close();
+    sqliteInstance.close();
     isDatabaseClosed = true;
     return { checkpointed, closed: true };
   } catch (err) {
@@ -2378,7 +3128,7 @@ function initializeDatabase() {
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
-  const schemaSql = fs3.readFileSync(SCHEMA_FILE_PATH, "utf-8");
+  const schemaSql = fs4.readFileSync(SCHEMA_FILE_PATH, "utf-8");
   db.exec(schemaSql);
   db.exec("BEGIN TRANSACTION;");
   try {
@@ -3026,7 +3776,7 @@ function mapTransactionRow(row) {
     createdAt: String(row.created_at)
   };
 }
-function mapEventSettingsRow(row) {
+function mapEventSettingsRow(row, activeMissionTimerFlags) {
   return {
     eventName: String(row.event_name),
     editionYear: Number(row.edition_year),
@@ -3040,7 +3790,11 @@ function mapEventSettingsRow(row) {
     rewardsEnabled: Boolean(row.rewards_enabled),
     rewardsLegalNote: String(row.rewards_legal_note),
     rewardsDescription: String(row.rewards_description),
-    defaultMissionTimerMinutes: Number(row.default_mission_timer_minutes || 5)
+    defaultMissionTimerMinutes: Number(row.default_mission_timer_minutes || 5),
+    timersEnabled: resolveEventTimersEnabled({
+      eventSettingsRow: row,
+      activeMissionTimerFlags
+    })
   };
 }
 function mapGovernancePlanRow(row) {
@@ -3464,9 +4218,12238 @@ function createInMemoryRateLimiter(options) {
   };
 }
 
+// server/http/migratedRoutes.ts
+import express from "express";
+import fs5 from "node:fs";
+
+// server/repositories/catalogAdmin/catalogAdminRepository.types.ts
+var ALLOWED_ADMIN_USER_ROLES = /* @__PURE__ */ new Set([
+  "PARTICIPANT",
+  "STARTUP",
+  "ADMIN"
+]);
+var ALLOWED_ADMIN_USER_STATUSES = /* @__PURE__ */ new Set([
+  "Ativo",
+  "Pendente",
+  "Inativo",
+  "Desclassificado"
+]);
+var EMAIL_VALIDATION_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+var MIN_ADMIN_USER_PASSWORD_LENGTH = 8;
+var MIN_MISSION_TIMER_MINUTES_CFG = 1;
+var MAX_MISSION_TIMER_MINUTES_CFG = 30;
+function normalizeAdminUserRoleValue(raw) {
+  const upper = String(raw || "").trim().toUpperCase();
+  return ALLOWED_ADMIN_USER_ROLES.has(upper) ? upper : null;
+}
+function computeUserInitials(name) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "PS";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+// server/http/migratedRoutes.ts
+var passthroughMiddleware = (_req, _res, next) => next();
+function registerMigratedRoutes(app2, deps) {
+  const {
+    getAuthRepo,
+    getCatalogAdminRepo,
+    getMissionEngineRepo,
+    getEvidenceValidationRepo,
+    getRankingHomologationRepo,
+    getParticipantsBootstrapRepo,
+    authMiddlewares: { requireAuth: requireAuth2, requireAdmin: requireAdmin2, requireParticipant: requireParticipant2 },
+    loginRateLimiter: loginRateLimiter2 = passthroughMiddleware,
+    adminLoginRateLimiter: adminLoginRateLimiter2 = passthroughMiddleware,
+    registerRateLimiter: registerRateLimiter2 = passthroughMiddleware,
+    recoverPasswordRateLimiter: recoverPasswordRateLimiter2 = passthroughMiddleware,
+    evidenceUploadRateLimiter: evidenceUploadRateLimiter2 = passthroughMiddleware,
+    evidenceStorageDir = EVIDENCE_STORAGE_DIR,
+    onSqliteLoginRefresh
+  } = deps;
+  app2.get(
+    "/api/auth/session",
+    asyncHandler(async (req, res) => {
+      const authRepo = getAuthRepo();
+      const session = await resolveSessionWithRepo(req, authRepo);
+      if (!session) {
+        res.status(401).json({
+          authenticated: false,
+          hasConfiguredAdmin: await authRepo.hasAdminAccount(),
+          error: "Sess\xE3o inv\xE1lida, expirada ou n\xE3o autenticada."
+        });
+        return;
+      }
+      const userRecord = await authRepo.findUserForAuthById(session.userId);
+      if (!userRecord) {
+        res.status(401).json({
+          authenticated: false,
+          hasConfiguredAdmin: await authRepo.hasAdminAccount(),
+          error: "Sess\xE3o inv\xE1lida, expirada ou n\xE3o autenticada."
+        });
+        return;
+      }
+      res.json({
+        authenticated: true,
+        session,
+        user: userRecord.participant,
+        hasConfiguredAdmin: await authRepo.hasAdminAccount()
+      });
+    })
+  );
+  app2.post(
+    "/api/auth/login",
+    loginRateLimiter2,
+    asyncHandler(async (req, res) => {
+      const { email, password } = req.body || {};
+      const cleanEmail = (email || "").trim().toLowerCase();
+      if (!cleanEmail || !password) {
+        res.status(401).json({
+          error: "E-mail ou senha inv\xE1lidos.",
+          code: "INVALID_CREDENTIALS"
+        });
+        return;
+      }
+      const authRepo = getAuthRepo();
+      const userRecord = await authRepo.findUserForAuthByEmail(cleanEmail);
+      if (!userRecord || userRecord.status === "Inativo") {
+        res.status(401).json({
+          error: "E-mail ou senha inv\xE1lidos.",
+          code: "INVALID_CREDENTIALS"
+        });
+        return;
+      }
+      const storedHash = userRecord.passwordHash;
+      if (!storedHash || !storedHash.startsWith("scrypt$") || !verifyPassword(password, storedHash)) {
+        res.status(401).json({
+          error: "E-mail ou senha inv\xE1lidos.",
+          code: "INVALID_CREDENTIALS"
+        });
+        return;
+      }
+      let user = userRecord.participant;
+      if (onSqliteLoginRefresh) {
+        await onSqliteLoginRefresh(userRecord.id);
+        const refreshed = await authRepo.findUserForAuthById(userRecord.id);
+        if (refreshed) {
+          user = refreshed.participant;
+        }
+      }
+      const sessionToken = await authRepo.createSession({
+        userId: user.id,
+        email: user.email,
+        role: user.role || "PARTICIPANT"
+      });
+      res.json({
+        token: sessionToken.token,
+        expiresAt: sessionToken.expiresAt,
+        user,
+        message: `Sess\xE3o autenticada para ${user.name} (${user.role}).`
+      });
+    })
+  );
+  app2.post(
+    "/api/auth/admin/login",
+    adminLoginRateLimiter2,
+    asyncHandler(async (req, res) => {
+      const { email, password } = req.body || {};
+      const cleanEmail = (email || "").trim().toLowerCase();
+      if (!cleanEmail || !password) {
+        res.status(400).json({
+          error: "Informe o e-mail e a senha administrativa."
+        });
+        return;
+      }
+      const authRepo = getAuthRepo();
+      const userRecord = await authRepo.findUserForAuthByEmail(cleanEmail);
+      if (!userRecord) {
+        res.status(401).json({
+          error: "Credenciais administrativas inv\xE1lidas."
+        });
+        return;
+      }
+      if (userRecord.role !== "ADMIN") {
+        res.status(403).json({
+          error: "Acesso negado (HTTP 403): esta conta possui perfil PARTICIPANT e n\xE3o tem autoriza\xE7\xE3o para acessar o Painel Administrativo.",
+          code: "FORBIDDEN_PARTICIPANT_ACCOUNT"
+        });
+        return;
+      }
+      if (!verifyPassword(password, userRecord.passwordHash)) {
+        res.status(401).json({
+          error: "Credenciais administrativas inv\xE1lidas."
+        });
+        return;
+      }
+      const adminUser = userRecord.participant;
+      const sessionToken = await authRepo.createSession({
+        userId: adminUser.id,
+        email: adminUser.email,
+        role: "ADMIN"
+      });
+      res.json({
+        token: sessionToken.token,
+        expiresAt: sessionToken.expiresAt,
+        user: adminUser,
+        message: `Autentica\xE7\xE3o administrativa confirmada para ${adminUser.name}.`
+      });
+    })
+  );
+  app2.post(
+    "/api/auth/logout",
+    asyncHandler(async (req, res) => {
+      const authRepo = getAuthRepo();
+      const rawToken = extractBearerToken(req);
+      if (rawToken) {
+        await authRepo.revokeSessionByRawToken(rawToken);
+      }
+      await authRepo.clearLegacyCurrentSessionFlag();
+      res.json({
+        success: true,
+        message: "Sess\xE3o encerrada e token invalidado no servidor."
+      });
+    })
+  );
+  app2.post(
+    "/api/participants/:id/reset-password",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const body = req.body || {};
+      const adminId = req.authSession.userId;
+      const authRepo = getAuthRepo();
+      const result = await authRepo.resetParticipantPassword({
+        adminId,
+        participantId: id,
+        newPassword: body.newPassword,
+        confirmPassword: body.confirmPassword
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          ok: false,
+          error: result.error,
+          code: result.code
+        });
+        return;
+      }
+      res.status(200).json({
+        ok: true,
+        participantId: result.participantId,
+        sessionsRevoked: result.sessionsRevoked,
+        updatedAt: result.updatedAt,
+        message: result.message
+      });
+    })
+  );
+  app2.get(
+    "/api/startups",
+    asyncHandler(async (req, res) => {
+      const session = await resolveSessionWithRepo(req, getAuthRepo());
+      const isAdmin = session?.role === "ADMIN";
+      const catalogRepo = getCatalogAdminRepo();
+      res.json(await catalogRepo.listStartups(isAdmin));
+    })
+  );
+  app2.post(
+    "/api/startups",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const catalogRepo = getCatalogAdminRepo();
+      const created = await catalogRepo.createStartup(req.body);
+      res.status(201).json(created);
+    })
+  );
+  app2.put(
+    "/api/startups/:id",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.updateStartup(id, req.body);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.patch(
+    "/api/startups/:id/toggle",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.toggleStartupActive(id);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.delete(
+    "/api/startups/:id",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.deleteStartup(id);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.get(
+    "/api/missions",
+    asyncHandler(async (req, res) => {
+      const session = await resolveSessionWithRepo(req, getAuthRepo());
+      const catalogRepo = getCatalogAdminRepo();
+      if (session?.role === "ADMIN") {
+        res.json(await catalogRepo.listAllMissions());
+        return;
+      }
+      if (session?.role === "PARTICIPANT") {
+        const missionRepo = getMissionEngineRepo();
+        res.json(await missionRepo.getParticipantMissions(session.userId));
+        return;
+      }
+      res.json(await catalogRepo.listActiveMissions());
+    })
+  );
+  app2.post(
+    "/api/missions",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const missionRepo = getMissionEngineRepo();
+      const result = await missionRepo.createMission(req.body || {});
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.status(result.httpStatus).json(result.data);
+    })
+  );
+  app2.put(
+    "/api/missions/:id",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const missionRepo = getMissionEngineRepo();
+      const result = await missionRepo.updateMission(id, req.body || {});
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.post(
+    "/api/missions/:id/start",
+    requireParticipant2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const participantId = req.authSession.userId;
+      const missionRepo = getMissionEngineRepo();
+      const result = await missionRepo.startMissionForParticipant(participantId, id);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          success: false,
+          errorCode: result.errorCode,
+          error: result.error
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.get(
+    "/api/missions/:id/timer",
+    requireParticipant2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const participantId = req.authSession.userId;
+      const missionRepo = getMissionEngineRepo();
+      const result = await missionRepo.getMissionTimer(participantId, id);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.patch(
+    "/api/missions/:id/status",
+    requireParticipant2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const { status } = req.body || {};
+      const participantId = req.authSession.userId;
+      const missionRepo = getMissionEngineRepo();
+      const result = await missionRepo.updateParticipantMissionStatus(participantId, id, status);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          success: false,
+          errorCode: result.code,
+          code: result.code,
+          error: result.error
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.post(
+    "/api/missions/:id/complete",
+    requireParticipant2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const participantId = req.authSession.userId;
+      const missionRepo = getMissionEngineRepo();
+      const result = await missionRepo.completeSequentialMission({
+        participantId,
+        missionId: id,
+        sourceType: "Miss\xE3o",
+        enforceNoEvidenceRequired: true
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          success: false,
+          status: result.status,
+          ...result.code ? { code: result.code } : {},
+          ...result.availableFrom ? { availableFrom: result.availableFrom } : {},
+          alreadyCompleted: result.alreadyCompleted || false,
+          error: result.message,
+          message: result.message
+        });
+        return;
+      }
+      res.json({
+        success: true,
+        status: "VALIDATED",
+        missionId: result.missionId,
+        completionPointsAwarded: result.completionPointsAwarded,
+        speedBonusAwarded: result.speedBonusAwarded,
+        unlockPointsAwarded: result.unlockPointsAwarded,
+        pointsAwarded: result.pointsAwarded,
+        nextMissionUnlocked: result.nextMissionUnlocked,
+        message: result.message
+      });
+    })
+  );
+  app2.patch(
+    "/api/missions/:id/toggle",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.toggleMissionActive(id);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.delete(
+    "/api/missions/:id",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const missionRepo = getMissionEngineRepo();
+      const result = await missionRepo.deleteMission(id);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.get(
+    "/api/admin/users",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const roleFilter = req.query.role ? normalizeAdminUserRoleValue(req.query.role) : null;
+      if (req.query.role && !roleFilter) {
+        res.status(400).json({ error: "Filtro de perfil inv\xE1lido.", code: "INVALID_ROLE_FILTER" });
+        return;
+      }
+      const catalogRepo = getCatalogAdminRepo();
+      res.json(await catalogRepo.listAdminUsers(roleFilter));
+    })
+  );
+  app2.post(
+    "/api/admin/users",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.createAdminUser(req.body || {});
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.status(result.httpStatus).json(result.data);
+    })
+  );
+  app2.put(
+    "/api/admin/users/:id",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.updateAdminUser(id, req.authSession?.userId, req.body || {});
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.delete(
+    "/api/admin/users/:id",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.deleteAdminUser(id, req.authSession?.userId);
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.get(
+    "/api/admin/settings",
+    asyncHandler(async (_req, res) => {
+      const catalogRepo = getCatalogAdminRepo();
+      const settings = await catalogRepo.getEventSettings();
+      if (!settings) {
+        res.status(404).json({ error: "Configura\xE7\xF5es do evento n\xE3o encontradas." });
+        return;
+      }
+      res.json(settings);
+    })
+  );
+  app2.put(
+    "/api/admin/settings",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.updateEventSettings(req.body || {});
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.get(
+    "/api/admin/timers",
+    requireAdmin2,
+    asyncHandler(async (_req, res) => {
+      const missionRepo = getMissionEngineRepo();
+      res.json(await missionRepo.getAdminTimers());
+    })
+  );
+  app2.put(
+    "/api/admin/timers",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const missionRepo = getMissionEngineRepo();
+      const result = await missionRepo.updateAdminTimers(req.body || {});
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          error: result.error,
+          ...result.code ? { code: result.code } : {}
+        });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  app2.get(
+    "/api/admin/governance",
+    requireAdmin2,
+    asyncHandler(async (_req, res) => {
+      const catalogRepo = getCatalogAdminRepo();
+      res.json(await catalogRepo.listGovernancePlans());
+    })
+  );
+  app2.put(
+    "/api/admin/governance/:id",
+    requireAdmin2,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const catalogRepo = getCatalogAdminRepo();
+      const result = await catalogRepo.updateGovernancePlan(id, req.body || {});
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ error: result.error });
+        return;
+      }
+      res.json(result.data);
+    })
+  );
+  if (getEvidenceValidationRepo) {
+    const evidenceRawBodyMiddleware = express.raw({
+      type: "application/octet-stream",
+      limit: "26mb"
+    });
+    const evidenceBatchMultipartMiddleware = express.raw({
+      type: "multipart/form-data",
+      limit: "20mb"
+    });
+    const sendProtectedEvidenceFile = (res, record) => {
+      try {
+        const filePath = resolveSafeEvidenceFilePath(record.storedName, evidenceStorageDir);
+        if (!fs5.existsSync(filePath)) {
+          res.status(404).json({
+            error: "Arquivo f\xEDsico de evid\xEAncia n\xE3o encontrado no servidor.",
+            code: "EVIDENCE_FILE_MISSING"
+          });
+          return;
+        }
+        const mimeType = record.mimeType || "application/octet-stream";
+        const rawDisplayName = String(record.displayFileName || "evidencia").replace(/[\r\n\x00-\x1f\x7f]+/g, "_").trim() || "evidencia";
+        const asciiFallback = rawDisplayName.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\x20-\x7e]/g, "_").replace(/["\\;]/g, "_").trim() || "evidencia";
+        const encodedUtf8 = encodeURIComponent(rawDisplayName).replace(
+          /['()*]/g,
+          (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+        );
+        const isPdf = mimeType === "application/pdf";
+        res.setHeader("Content-Type", mimeType);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Cache-Control", "private, no-store");
+        res.setHeader(
+          "Content-Disposition",
+          `${isPdf ? "attachment" : "inline"}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
+        );
+        res.sendFile(filePath);
+      } catch {
+        res.status(400).json({
+          error: "Refer\xEAncia de arquivo inv\xE1lida.",
+          code: "INVALID_EVIDENCE_REFERENCE"
+        });
+      }
+    };
+    app2.post(
+      "/api/evidences/upload",
+      evidenceUploadRateLimiter2,
+      (req, res, next) => {
+        evidenceRawBodyMiddleware(req, res, (err) => {
+          if (err) {
+            if (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413) {
+              res.status(413).json({
+                error: "O arquivo excede o limite m\xE1ximo permitido.",
+                code: "FILE_TOO_LARGE"
+              });
+              return;
+            }
+            res.status(400).json({
+              error: "Falha ao processar o arquivo enviado.",
+              code: "INVALID_UPLOAD_PAYLOAD"
+            });
+            return;
+          }
+          next();
+        });
+      },
+      requireParticipant2,
+      asyncHandler(async (req, res) => {
+        const session = req.authSession;
+        const headerParticipantId = String(req.headers["x-participant-id"] || "").trim();
+        if (headerParticipantId && headerParticipantId !== session.userId) {
+          res.status(403).json({
+            error: "Opera\xE7\xE3o negada: n\xE3o \xE9 permitido enviar evid\xEAncias em nome de outro participante.",
+            code: "FORBIDDEN_PARTICIPANT_MISMATCH"
+          });
+          return;
+        }
+        const missionId = String(req.headers["x-mission-id"] || "").trim();
+        const rawFileNameHeader = String(req.headers["x-file-name"] || "evidencia");
+        let decodedFileName = rawFileNameHeader;
+        try {
+          decodedFileName = decodeURIComponent(rawFileNameHeader);
+        } catch {
+          decodedFileName = rawFileNameHeader;
+        }
+        const declaredMimeType = String(req.headers["x-file-mime"] || "").trim();
+        const rawDescHeader = String(req.headers["x-evidence-description"] || "");
+        let decodedDesc = rawDescHeader;
+        try {
+          decodedDesc = decodeURIComponent(rawDescHeader);
+        } catch {
+          decodedDesc = rawDescHeader;
+        }
+        const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const repo = getEvidenceValidationRepo();
+        const result = await repo.submitEvidenceUpload({
+          participantId: session.userId,
+          participantName: session.name,
+          missionId,
+          buffer,
+          originalName: decodedFileName,
+          declaredMimeType,
+          description: decodedDesc,
+          storageDir: evidenceStorageDir
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {},
+            ...result.availableFrom ? { availableFrom: result.availableFrom } : {}
+          });
+          return;
+        }
+        res.status(201).json({
+          ok: true,
+          validation: result.data,
+          message: "Evid\xEAncia registrada com sucesso. Pontua\xE7\xE3o contabilizada e pr\xF3xima miss\xE3o liberada (evid\xEAncia sujeita \xE0 confer\xEAncia final)."
+        });
+      })
+    );
+    app2.post(
+      "/api/evidences/upload-batch",
+      evidenceUploadRateLimiter2,
+      (req, res, next) => {
+        evidenceBatchMultipartMiddleware(req, res, (err) => {
+          if (err) {
+            if (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413) {
+              res.status(413).json({
+                error: "O conjunto de arquivos excede o limite m\xE1ximo permitido (5 MB por imagem).",
+                code: "FILE_TOO_LARGE"
+              });
+              return;
+            }
+            res.status(400).json({
+              error: "Falha ao processar os arquivos enviados.",
+              code: "INVALID_UPLOAD_PAYLOAD"
+            });
+            return;
+          }
+          next();
+        });
+      },
+      requireParticipant2,
+      asyncHandler(async (req, res) => {
+        const session = req.authSession;
+        const headerParticipantId = String(req.headers["x-participant-id"] || "").trim();
+        if (headerParticipantId && headerParticipantId !== session.userId) {
+          res.status(403).json({
+            error: "Opera\xE7\xE3o negada: n\xE3o \xE9 permitido enviar evid\xEAncias em nome de outro participante.",
+            code: "FORBIDDEN_PARTICIPANT_MISMATCH"
+          });
+          return;
+        }
+        const contentType = String(req.headers["content-type"] || "");
+        if (!contentType.toLowerCase().includes("multipart/form-data") || !Buffer.isBuffer(req.body)) {
+          res.status(400).json({
+            error: "Envio inv\xE1lido: utilize multipart/form-data com as imagens exigidas.",
+            code: "INVALID_MULTIPART_PAYLOAD"
+          });
+          return;
+        }
+        let formData;
+        try {
+          const parseReq = new Request("http://localhost/api/evidences/upload-batch", {
+            method: "POST",
+            headers: { "content-type": contentType },
+            body: new Uint8Array(req.body)
+          });
+          formData = await parseReq.formData();
+        } catch {
+          res.status(400).json({
+            error: "N\xE3o foi poss\xEDvel ler os arquivos do formul\xE1rio multipart.",
+            code: "INVALID_MULTIPART_PAYLOAD"
+          });
+          return;
+        }
+        const missionId = String(
+          formData.get("missionId") || req.headers["x-mission-id"] || ""
+        ).trim();
+        const description = String(formData.get("description") || "").trim();
+        const rawEntries = [
+          ...formData.getAll("files"),
+          ...formData.getAll("files[]"),
+          ...formData.getAll("file")
+        ];
+        const parsedFiles = [];
+        for (const entry of rawEntries) {
+          if (entry && typeof entry !== "string" && typeof entry.arrayBuffer === "function") {
+            const fileObj = entry;
+            const arrBuf = await fileObj.arrayBuffer();
+            parsedFiles.push({
+              buffer: Buffer.from(arrBuf),
+              originalName: fileObj.name || `imagem-${parsedFiles.length + 1}.jpg`,
+              declaredMimeType: fileObj.type || "application/octet-stream"
+            });
+          }
+        }
+        const repo = getEvidenceValidationRepo();
+        const result = await repo.submitEvidenceBatch({
+          participantId: session.userId,
+          participantName: session.name,
+          missionId,
+          files: parsedFiles,
+          description,
+          storageDir: evidenceStorageDir
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {},
+            ...result.availableFrom ? { availableFrom: result.availableFrom } : {}
+          });
+          return;
+        }
+        res.status(201).json({
+          ok: true,
+          validation: result.data,
+          message: "As evid\xEAncias foram registradas com sucesso em uma \xFAnica conclus\xE3o. Pontua\xE7\xE3o contabilizada e miss\xE3o conclu\xEDda (sujeita \xE0 confer\xEAncia final)."
+        });
+      })
+    );
+    app2.get(
+      "/api/evidences/me",
+      requireAuth2,
+      asyncHandler(async (req, res) => {
+        const repo = getEvidenceValidationRepo();
+        res.json(await repo.listParticipantEvidences(req.authSession.userId));
+      })
+    );
+    app2.get(
+      "/api/evidences/:id/file",
+      requireAuth2,
+      asyncHandler(async (req, res) => {
+        const session = req.authSession;
+        const id = String(req.params.id);
+        const repo = getEvidenceValidationRepo();
+        const record = await repo.getEvidenceFileForDownload(id);
+        if (!record) {
+          res.status(404).json({
+            error: "Arquivo de evid\xEAncia n\xE3o encontrado.",
+            code: "EVIDENCE_FILE_NOT_FOUND"
+          });
+          return;
+        }
+        const isOwner = record.participantId === session.userId;
+        const isAdminUser = session.role === "ADMIN";
+        if (!isOwner && !isAdminUser) {
+          res.status(403).json({
+            error: "Acesso negado: voc\xEA s\xF3 pode consultar suas pr\xF3prias evid\xEAncias.",
+            code: "FORBIDDEN_EVIDENCE_ACCESS"
+          });
+          return;
+        }
+        sendProtectedEvidenceFile(res, record);
+      })
+    );
+    app2.get(
+      "/api/evidences/:id/files/:fileId",
+      requireAuth2,
+      asyncHandler(async (req, res) => {
+        const session = req.authSession;
+        const id = String(req.params.id);
+        const fileId = String(req.params.fileId);
+        const repo = getEvidenceValidationRepo();
+        const record = await repo.getEvidenceBatchFileForDownload(id, fileId);
+        if (!record) {
+          res.status(404).json({
+            error: "Arquivo de evid\xEAncia n\xE3o encontrado.",
+            code: "EVIDENCE_FILE_NOT_FOUND"
+          });
+          return;
+        }
+        const isOwner = record.participantId === session.userId;
+        const isAdminUser = session.role === "ADMIN";
+        if (!isOwner && !isAdminUser) {
+          res.status(403).json({
+            error: "Acesso negado: voc\xEA s\xF3 pode consultar suas pr\xF3prias evid\xEAncias.",
+            code: "FORBIDDEN_EVIDENCE_ACCESS"
+          });
+          return;
+        }
+        sendProtectedEvidenceFile(res, record);
+      })
+    );
+    app2.get(
+      "/api/validations",
+      requireAdmin2,
+      asyncHandler(async (_req, res) => {
+        const repo = getEvidenceValidationRepo();
+        res.json(await repo.listAdminValidations());
+      })
+    );
+    app2.post(
+      "/api/validations",
+      requireParticipant2,
+      asyncHandler(async (req, res) => {
+        const session = req.authSession;
+        const p = req.body || {};
+        if (p.participantId !== void 0 && p.participantId !== null && String(p.participantId).trim() !== "" && String(p.participantId) !== session.userId) {
+          res.status(403).json({
+            error: "Opera\xE7\xE3o negada: n\xE3o \xE9 permitido enviar valida\xE7\xF5es em nome de outro participante.",
+            code: "FORBIDDEN_PARTICIPANT_MISMATCH"
+          });
+          return;
+        }
+        const repo = getEvidenceValidationRepo();
+        const result = await repo.submitTextValidation({
+          participantId: session.userId,
+          participantName: session.name,
+          missionId: String(p.missionId || "").trim(),
+          evidenceDescription: p.evidenceDescription ? String(p.evidenceDescription) : void 0,
+          evidenceCode: p.evidenceCode ? String(p.evidenceCode) : void 0
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {},
+            ...result.status ? { status: result.status } : {},
+            ...result.availableFrom ? { availableFrom: result.availableFrom } : {}
+          });
+          return;
+        }
+        res.status(201).json(result.data);
+      })
+    );
+    app2.patch(
+      "/api/validations/:id/review",
+      requireAdmin2,
+      asyncHandler(async (req, res) => {
+        const id = String(req.params.id);
+        const { decision, rejectionReason } = req.body || {};
+        const adminReviewer = req.authSession?.email || req.authSession?.userId || "admin";
+        const repo = getEvidenceValidationRepo();
+        const result = await repo.reviewValidation({
+          validationId: id,
+          decision: String(decision || ""),
+          rejectionReason: rejectionReason ?? null,
+          adminReviewer
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {}
+          });
+          return;
+        }
+        res.json(result.data);
+      })
+    );
+  }
+  if (getRankingHomologationRepo) {
+    app2.get(
+      "/api/ranking/public",
+      asyncHandler(async (req, res) => {
+        const session = await resolveSessionWithRepo(req, getAuthRepo());
+        const repo = getRankingHomologationRepo();
+        res.json(await repo.getPublicRanking(session?.userId));
+      })
+    );
+    app2.get(
+      "/api/ranking/transactions",
+      requireAdmin2,
+      asyncHandler(async (_req, res) => {
+        const repo = getRankingHomologationRepo();
+        res.json(await repo.listTransactions());
+      })
+    );
+    app2.get(
+      "/api/ranking/reservation/:participantId",
+      requireAdmin2,
+      asyncHandler(async (req, res) => {
+        const participantId = String(req.params.participantId);
+        const repo = getRankingHomologationRepo();
+        const result = await repo.getParticipantReservation(participantId);
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {}
+          });
+          return;
+        }
+        res.json(result.data);
+      })
+    );
+    app2.post(
+      "/api/ranking/adjust",
+      requireAdmin2,
+      asyncHandler(async (req, res) => {
+        const { participantId, pointsDelta, reason } = req.body || {};
+        const repo = getRankingHomologationRepo();
+        const result = await repo.adjustParticipantPoints({
+          participantId: String(participantId || ""),
+          pointsDelta: Number(pointsDelta || 0),
+          reason
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {},
+            ...result.extra || {}
+          });
+          return;
+        }
+        res.json(result.data);
+      })
+    );
+    app2.post(
+      "/api/admin/participants/:id/disqualify",
+      requireAdmin2,
+      asyncHandler(async (req, res) => {
+        const id = String(req.params.id);
+        const { reason, confirmed } = req.body || {};
+        const adminActor = req.authSession?.email || req.authSession?.userId || "admin";
+        const repo = getRankingHomologationRepo();
+        const result = await repo.disqualifyParticipant({
+          participantId: id,
+          reason,
+          confirmed,
+          adminActor
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {}
+          });
+          return;
+        }
+        res.json(result.data);
+      })
+    );
+    app2.get(
+      "/api/homologations",
+      requireAdmin2,
+      asyncHandler(async (_req, res) => {
+        const repo = getRankingHomologationRepo();
+        res.json(await repo.listHomologationsWithSnapshots());
+      })
+    );
+    app2.post(
+      "/api/admin/homologations",
+      requireAdmin2,
+      asyncHandler(async (req, res) => {
+        const { scope, eventDate, participantId, conferenceCompleted } = req.body || {};
+        const adminActor = req.authSession?.email || req.authSession?.userId || "admin";
+        const repo = getRankingHomologationRepo();
+        const result = await repo.createHomologation({
+          scope: String(scope || ""),
+          eventDate: eventDate ?? null,
+          participantId,
+          conferenceCompleted,
+          adminActor
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {},
+            ...result.extra || {}
+          });
+          return;
+        }
+        res.status(result.httpStatus).json(result.data);
+      })
+    );
+    app2.get(
+      "/api/ranking/daily",
+      asyncHandler(async (req, res) => {
+        const session = await resolveSessionWithRepo(req, getAuthRepo());
+        const repo = getRankingHomologationRepo();
+        res.json(await repo.getDailyRankings({ currentUserId: session?.userId }));
+      })
+    );
+    app2.get(
+      "/api/admin/daily-awards",
+      requireAdmin2,
+      asyncHandler(async (_req, res) => {
+        const repo = getRankingHomologationRepo();
+        res.json(await repo.getDailyRankings());
+      })
+    );
+    app2.get(
+      "/api/admin/metrics",
+      requireAdmin2,
+      asyncHandler(async (_req, res) => {
+        const repo = getRankingHomologationRepo();
+        res.json(await repo.getAdminMetrics());
+      })
+    );
+  }
+  if (getParticipantsBootstrapRepo) {
+    app2.get(
+      "/api/health",
+      asyncHandler(async (_req, res) => {
+        const repo = getParticipantsBootstrapRepo();
+        res.json(await repo.getHealth());
+      })
+    );
+    app2.get(
+      "/api/bootstrap",
+      asyncHandler(async (req, res) => {
+        const session = await resolveSessionWithRepo(req, getAuthRepo());
+        const repo = getParticipantsBootstrapRepo();
+        res.json(await repo.getBootstrap(session));
+      })
+    );
+    app2.post(
+      "/api/auth/register",
+      registerRateLimiter2,
+      asyncHandler(async (req, res) => {
+        const repo = getParticipantsBootstrapRepo();
+        const result = await repo.registerParticipant(req.body || {});
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {}
+          });
+          return;
+        }
+        res.status(result.httpStatus).json(result.data);
+      })
+    );
+    app2.post(
+      "/api/auth/recover-password",
+      recoverPasswordRateLimiter2,
+      asyncHandler(async (req, res) => {
+        const { email } = req.body || {};
+        const repo = getParticipantsBootstrapRepo();
+        res.json(await repo.recoverPassword(String(email || "")));
+      })
+    );
+    app2.get(
+      "/api/participants",
+      requireAdmin2,
+      asyncHandler(async (_req, res) => {
+        const repo = getParticipantsBootstrapRepo();
+        res.json(await repo.listParticipants());
+      })
+    );
+    app2.get(
+      "/api/participants/me",
+      requireAuth2,
+      asyncHandler(async (req, res) => {
+        const repo = getParticipantsBootstrapRepo();
+        const current = await repo.getParticipantById(req.authSession.userId);
+        if (!current) {
+          res.status(401).json({
+            error: "Sess\xE3o inv\xE1lida ou usu\xE1rio n\xE3o encontrado.",
+            code: "AUTH_REQUIRED"
+          });
+          return;
+        }
+        res.json(current);
+      })
+    );
+    app2.put(
+      "/api/participants/me",
+      requireAuth2,
+      asyncHandler(async (req, res) => {
+        const session = req.authSession;
+        const repo = getParticipantsBootstrapRepo();
+        const result = await repo.updateParticipantProfile(
+          session.userId,
+          req.body || {},
+          { allowAdminFields: session.role === "ADMIN" }
+        );
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {}
+          });
+          return;
+        }
+        res.json(result.data);
+      })
+    );
+    app2.get(
+      "/api/participants/me/image-consent",
+      requireAuth2,
+      asyncHandler(async (req, res) => {
+        const repo = getParticipantsBootstrapRepo();
+        const result = await repo.getImageConsent(req.authSession.userId);
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {}
+          });
+          return;
+        }
+        res.json(result.data);
+      })
+    );
+    app2.put(
+      "/api/participants/me/image-consent",
+      requireAuth2,
+      asyncHandler(async (req, res) => {
+        const { authorized } = req.body || {};
+        const repo = getParticipantsBootstrapRepo();
+        const result = await repo.updateImageConsent(req.authSession.userId, authorized);
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {}
+          });
+          return;
+        }
+        res.json(result.data);
+      })
+    );
+    app2.patch(
+      "/api/participants/:id/role",
+      requireAdmin2,
+      asyncHandler(async (_req, res) => {
+        res.status(403).json({
+          error: "Opera\xE7\xE3o bloqueada: promo\xE7\xE3o de contas a ADMIN s\xF3 pode ser realizada via script seguro de provisionamento no servidor.",
+          code: "ROLE_MUTATION_RESTRICTED"
+        });
+      })
+    );
+    app2.patch(
+      "/api/participants/:id/status",
+      requireAdmin2,
+      asyncHandler(async (req, res) => {
+        const id = String(req.params.id);
+        const { status, role } = req.body || {};
+        const repo = getParticipantsBootstrapRepo();
+        const result = await repo.updateParticipantStatus(id, String(status || ""), role);
+        if (!result.ok) {
+          res.status(result.httpStatus).json({
+            error: result.error,
+            ...result.code ? { code: result.code } : {}
+          });
+          return;
+        }
+        res.json(result.data);
+      })
+    );
+  }
+}
+var apiNotFoundHandler = (_req, res) => {
+  res.status(404).json({ error: "Endpoint da API n\xE3o encontrado.", code: "API_NOT_FOUND" });
+};
+var globalApiErrorHandler = (err, _req, res, next) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const status = typeof err?.status === "number" && err.status >= 400 && err.status < 600 ? err.status : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
+  const code = err?.code === "CORS_ORIGIN_FORBIDDEN" ? "CORS_ORIGIN_FORBIDDEN" : err?.type === "entity.too.large" || status === 413 ? "FILE_TOO_LARGE" : err?.type === "entity.parse.failed" ? "INVALID_JSON_PAYLOAD" : status >= 500 ? "INTERNAL_SERVER_ERROR" : String(err?.code || "REQUEST_ERROR");
+  const safeMessage = code === "CORS_ORIGIN_FORBIDDEN" ? "Origem n\xE3o autorizada pela pol\xEDtica de CORS." : code === "FILE_TOO_LARGE" ? "O arquivo ou payload excede o limite m\xE1ximo permitido." : code === "INVALID_JSON_PAYLOAD" ? "Corpo da requisi\xE7\xE3o JSON inv\xE1lido." : status >= 500 ? "Erro interno no servidor. Tente novamente em instantes." : String(err?.message || "N\xE3o foi poss\xEDvel processar a requisi\xE7\xE3o.");
+  if (status >= 500) {
+    console.error(`[API Error] status=${status} code=${code} message=${err?.message || "unknown"}`);
+  }
+  res.status(status).json({
+    error: safeMessage,
+    code
+  });
+};
+
+// server/repositories/missionEngine/missionEngineRepository.types.ts
+var MISSION_TIMER_MIN_MINUTES = 1;
+var MISSION_TIMER_MAX_MINUTES = 30;
+var MISSION_TIMER_DEFAULT_MINUTES = 5;
+var MAX_PARTICIPANT_POINTS_LIMIT = 1e3;
+function checkMissionBeforeAvailableFrom(availableFrom, nowMs = Date.now()) {
+  if (availableFrom === null || availableFrom === void 0) {
+    return { blocked: false, availableFromIso: null, availableFromMs: null };
+  }
+  const trimmed = String(availableFrom).trim();
+  if (!trimmed) {
+    return { blocked: false, availableFromIso: null, availableFromMs: null };
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) {
+    return { blocked: false, availableFromIso: trimmed, availableFromMs: null };
+  }
+  return {
+    blocked: nowMs < parsedMs,
+    availableFromIso: trimmed,
+    availableFromMs: parsedMs
+  };
+}
+var CIRCUIT_STRUCTURAL_ADVISORY_LOCK_KEY = 20260304;
+var VALID_MISSION_EVIDENCE_TYPES = [
+  "photo",
+  "print",
+  "video",
+  "photo_or_video",
+  "text",
+  "file",
+  "both"
+];
+
+// server/repositories/catalogAdmin/catalogAdminRepository.pg.ts
+var VALID_SCHEMA_REGEX2 = /^[a-z_][a-z0-9_]*$/;
+function validateOptionalSchema2(schemaName) {
+  if (!schemaName) return void 0;
+  if (!VALID_SCHEMA_REGEX2.test(schemaName)) {
+    throw new Error(`INVALID_PG_SCHEMA_NAME: "${schemaName}"`);
+  }
+  return schemaName;
+}
+function mapPgStartupRow(row) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    shortName: String(row.short_name),
+    tagline: String(row.tagline),
+    description: String(row.description),
+    category: String(row.category),
+    solutionPresentation: String(row.solution_presentation),
+    boothNumber: String(row.booth_number),
+    logoText: String(row.logo_text),
+    availablePoints: toSafeNumber(row.available_points, 0),
+    active: toBool(row.active, true),
+    isConfigurableGuest: toBool(row.is_configurable_guest, false),
+    website: row.website ? String(row.website) : void 0,
+    instagramUrl: row.instagram_url ? String(row.instagram_url) : void 0,
+    logoPath: row.logo_path ? String(row.logo_path) : void 0
+  };
+}
+var VALID_EVIDENCE_TYPES = /* @__PURE__ */ new Set([
+  "photo",
+  "print",
+  "video",
+  "photo_or_video",
+  "text",
+  "file",
+  "both"
+]);
+function mapPgMissionRow(row) {
+  const rawEvType = row.evidence_type ? String(row.evidence_type) : "";
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    description: String(row.description),
+    startupId: String(row.startup_id),
+    startupName: String(row.startup_name),
+    category: row.category,
+    points: toSafeNumber(row.points, 0),
+    estimatedTime: String(row.estimated_time),
+    status: row.status,
+    period: String(row.period),
+    completionCriteria: String(row.completion_criteria),
+    active: toBool(row.active, true),
+    qrCodeRequired: row.qr_code_required ? String(row.qr_code_required) : void 0,
+    quizQuestions: row.quiz_questions_json ? parseJsonField(row.quiz_questions_json, void 0) : void 0,
+    timerMinutes: row.timer_minutes !== null && row.timer_minutes !== void 0 ? toSafeNumber(row.timer_minutes, 5) : null,
+    timerEnabled: row.timer_enabled === void 0 || row.timer_enabled === null ? true : toBool(row.timer_enabled, true),
+    sequenceOrder: row.sequence_order !== null && row.sequence_order !== void 0 ? toSafeNumber(row.sequence_order, 0) : void 0,
+    trackId: row.track_id ? String(row.track_id) : null,
+    relativeWeight: row.relative_weight !== null && row.relative_weight !== void 0 ? toSafeNumber(row.relative_weight, 10) : 10,
+    unlockPoints: row.unlock_points !== null && row.unlock_points !== void 0 ? toSafeNumber(row.unlock_points, 0) : void 0,
+    completionPoints: row.completion_points !== null && row.completion_points !== void 0 ? toSafeNumber(row.completion_points, 0) : void 0,
+    maxSpeedBonus: row.max_speed_bonus !== null && row.max_speed_bonus !== void 0 ? toSafeNumber(row.max_speed_bonus, 0) : void 0,
+    requiresEvidence: toBool(row.requires_evidence, false),
+    evidenceType: VALID_EVIDENCE_TYPES.has(rawEvType) ? rawEvType : void 0,
+    requiredEvidenceCount: Math.max(1, toSafeNumber(row.required_evidence_count, 1)),
+    maxVideoSeconds: row.max_video_seconds !== null && row.max_video_seconds !== void 0 ? toSafeNumber(row.max_video_seconds, 0) : null,
+    allowSharedEvidence: toBool(row.allow_shared_evidence, false),
+    externalLink: row.external_link ? String(row.external_link) : void 0,
+    availableFrom: row.available_from ? String(row.available_from) : null
+  };
+}
+function mapPgEventSettingsRow(row, activeMissionTimerFlags) {
+  return {
+    eventName: String(row.event_name),
+    editionYear: toSafeNumber(row.edition_year, 2026),
+    dates: String(row.dates),
+    location: String(row.location),
+    city: String(row.city),
+    description: String(row.description),
+    activePeriod: String(row.active_period),
+    scoringRules: parseJsonField(row.scoring_rules_json, []),
+    tieBreakerCriteria: parseJsonField(
+      row.tie_breaker_criteria_json,
+      []
+    ),
+    rewardsEnabled: toBool(row.rewards_enabled, false),
+    rewardsLegalNote: String(row.rewards_legal_note),
+    rewardsDescription: String(row.rewards_description),
+    defaultMissionTimerMinutes: toSafeNumber(row.default_mission_timer_minutes, 5),
+    timersEnabled: resolveEventTimersEnabled({
+      eventSettingsRow: row,
+      activeMissionTimerFlags
+    })
+  };
+}
+function mapPgGovernancePlanRow(row) {
+  return {
+    id: String(row.id),
+    code: String(row.code),
+    name: String(row.name),
+    objective: String(row.objective),
+    description: String(row.description),
+    responsible: String(row.responsible),
+    indicators: String(row.indicators),
+    status: row.status,
+    relatedDocuments: parseJsonField(
+      row.related_documents_json,
+      []
+    )
+  };
+}
+function mapPgParticipantRow2(row) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    nickname: String(row.nickname),
+    email: String(row.email),
+    phone: row.phone ? String(row.phone) : null,
+    role: normalizeUserRole(row.role),
+    startupId: row.startup_id ? String(row.startup_id) : null,
+    avatar: String(row.avatar),
+    points: toSafeNumber(row.points, 0),
+    rankingPosition: toSafeNumber(row.ranking_position, 0),
+    completedMissionsCount: toSafeNumber(row.completed_missions_count, 0),
+    visitedStartupsIds: parseJsonField(row.visited_startups_json, []),
+    registeredAt: String(row.registered_at),
+    status: row.status,
+    disqualifiedAt: row.disqualified_at ? String(row.disqualified_at) : null,
+    disqualifiedBy: row.disqualified_by ? String(row.disqualified_by) : null,
+    disqualificationReason: row.disqualification_reason ? String(row.disqualification_reason) : null,
+    privacyPreferences: {
+      showNicknameInPublicRanking: toBool(row.show_nickname_in_public_ranking, true),
+      allowActivityNotifications: toBool(row.allow_activity_notifications, true),
+      shareStartupInterests: toBool(row.share_startup_interests, false)
+    },
+    imagePublicityConsent: toBool(row.image_publicity_consent, false),
+    imagePublicityConsentUpdatedAt: row.image_publicity_consent_updated_at ? String(row.image_publicity_consent_updated_at) : null,
+    imagePublicityConsentVersion: row.image_publicity_consent_version ? String(row.image_publicity_consent_version) : null,
+    privacyNoticeAccepted: toBool(row.privacy_notice_accepted, false),
+    privacyNoticeAcceptedAt: row.privacy_notice_accepted_at ? String(row.privacy_notice_accepted_at) : null,
+    privacyNoticeVersion: row.privacy_notice_version ? String(row.privacy_notice_version) : null
+  };
+}
+function createPgCatalogAdminRepository(pool, options = {}) {
+  const schemaName = validateOptionalSchema2(options.schemaName);
+  async function runTx(fn, txOptions) {
+    return withPgTransaction(
+      pool,
+      async (client) => {
+        if (schemaName) {
+          await client.query(`SET LOCAL search_path TO "${schemaName}"`);
+        }
+        return fn(client);
+      },
+      txOptions
+    );
+  }
+  async function runQuery(sql, values, readOnly = false) {
+    if (schemaName) {
+      return runTx((client) => client.query(sql, values), { readOnly });
+    }
+    return pool.query(sql, values);
+  }
+  async function hasOfficialCircuitStartedPg(client) {
+    const { rows } = await client.query(`
+      SELECT (
+        (SELECT COUNT(*)
+         FROM participant_missions pm
+         INNER JOIN missions m ON pm.mission_id = m.id
+         WHERE m.sequence_order IS NOT NULL
+           AND (
+             pm.status IN ('Em andamento', 'Aguardando valida\xE7\xE3o', 'Conclu\xEDda')
+             OR pm.started_at_ms IS NOT NULL
+             OR pm.completed_at_ms IS NOT NULL
+           )
+        ) +
+        (SELECT COUNT(*)
+         FROM mission_completions mc
+         INNER JOIN missions m ON mc.mission_id = m.id
+         WHERE m.sequence_order IS NOT NULL
+        ) +
+        (SELECT COUNT(*)
+         FROM points_transactions pt
+         INNER JOIN missions m ON pt.mission_id = m.id
+         WHERE m.sequence_order IS NOT NULL
+        ) +
+        (SELECT COUNT(*)
+         FROM qr_scans qs
+         INNER JOIN qr_codes q ON qs.qr_code_id = q.id
+         INNER JOIN missions m ON q.mission_id = m.id
+         WHERE m.sequence_order IS NOT NULL
+        )
+      ) AS total_activity
+    `);
+    return toSafeNumber(rows[0]?.total_activity, 0) > 0;
+  }
+  async function hasActiveDefaultMissionTimerPg(client, nowMs) {
+    const { rows } = await client.query(
+      `SELECT COUNT(*) AS count
+       FROM participant_missions pm
+       INNER JOIN missions m ON m.id = pm.mission_id
+       WHERE m.active = TRUE
+         AND m.sequence_order IS NOT NULL
+         AND m.timer_minutes IS NULL
+         AND pm.status = 'Em andamento'
+         AND pm.started_at_ms IS NOT NULL
+         AND pm.completed_at_ms IS NULL
+         AND (pm.target_end_at_ms IS NULL OR pm.target_end_at_ms > $1)`,
+      [nowMs]
+    );
+    return toSafeNumber(rows[0]?.count, 0) > 0;
+  }
+  async function compactCircuitSequencesPg(client) {
+    await client.query(
+      "UPDATE missions SET sequence_order = NULL WHERE active = FALSE AND sequence_order IS NOT NULL"
+    );
+    const activeRes = await client.query(`
+      SELECT id, sequence_order, COALESCE(track_id, 'default') AS track_key
+      FROM missions
+      WHERE active = TRUE AND sequence_order IS NOT NULL
+      ORDER BY track_key ASC, sequence_order ASC, id ASC
+      FOR UPDATE
+    `);
+    if (activeRes.rows.length === 0) {
+      return;
+    }
+    const byTrack = /* @__PURE__ */ new Map();
+    for (const row of activeRes.rows) {
+      const list = byTrack.get(row.track_key) || [];
+      list.push({ id: row.id, sequence_order: toSafeNumber(row.sequence_order, 0) });
+      byTrack.set(row.track_key, list);
+    }
+    for (const [, list] of byTrack.entries()) {
+      for (let i = 0; i < list.length; i++) {
+        await client.query("UPDATE missions SET sequence_order = $1 WHERE id = $2", [
+          -(i + 1),
+          list[i].id
+        ]);
+      }
+    }
+    await client.query(
+      "UPDATE missions SET sequence_order = -sequence_order WHERE sequence_order < 0"
+    );
+  }
+  async function recalculateCircuitMissionPointsPg(client) {
+    const candidateRes = await client.query(`
+      SELECT id, title, sequence_order, COALESCE(track_id, 'default') AS track_key,
+             COALESCE(relative_weight, 10) AS relative_weight
+      FROM missions
+      WHERE active = TRUE AND sequence_order IS NOT NULL
+      ORDER BY track_key ASC, sequence_order ASC, id ASC
+    `);
+    const candidateRows = candidateRes.rows;
+    if (candidateRows.length === 0) {
+      throw new Error(
+        "Nenhuma miss\xE3o oficial ativa encontrada no circuito para redistribui\xE7\xE3o de pontua\xE7\xE3o."
+      );
+    }
+    const byTrack = /* @__PURE__ */ new Map();
+    for (const row of candidateRows) {
+      const trackKey = String(row.track_key || "default");
+      const list = byTrack.get(trackKey) || [];
+      list.push(row);
+      byTrack.set(trackKey, list);
+    }
+    for (const [trackKey, trackRows] of byTrack.entries()) {
+      const seenOrders = /* @__PURE__ */ new Set();
+      for (const row of trackRows) {
+        const seq = toSafeNumber(row.sequence_order, -1);
+        if (!Number.isInteger(seq) || seq < 1) {
+          throw new Error(
+            `Ordem sequencial inv\xE1lida detectada na miss\xE3o "${row.title}" (ID: ${row.id}, trilha: ${trackKey}): ${row.sequence_order}. Deve ser um n\xFAmero inteiro positivo.`
+          );
+        }
+        if (seenOrders.has(seq)) {
+          throw new Error(
+            `Ordem sequencial duplicada detectada na trilha "${trackKey}": posi\xE7\xE3o ${seq} utilizada por mais de uma miss\xE3o.`
+          );
+        }
+        seenOrders.add(seq);
+      }
+      for (let i = 0; i < trackRows.length; i++) {
+        const row = trackRows[i];
+        const seq = toSafeNumber(row.sequence_order, -1);
+        const expected = i + 1;
+        if (seq !== expected) {
+          throw new Error(
+            `A sequ\xEAncia da trilha "${trackKey}" n\xE3o \xE9 cont\xEDgua a partir de 1: esperava posi\xE7\xE3o ${expected}, mas encontrou posi\xE7\xE3o ${seq} na miss\xE3o "${row.title}" (ID: ${row.id}).`
+          );
+        }
+      }
+    }
+    const weights = candidateRows.map((row) => {
+      const w = toSafeNumber(row.relative_weight, 10);
+      return Number.isFinite(w) && w > 0 ? w : 10;
+    });
+    const distributions = distributeWeightedCircuitPoints(weights);
+    for (let i = 0; i < candidateRows.length; i++) {
+      const row = candidateRows[i];
+      const dist = distributions[i];
+      await client.query(
+        `
+          UPDATE missions
+          SET unlock_points = $1,
+              completion_points = $2,
+              max_speed_bonus = $3,
+              points = $4
+          WHERE id = $5
+        `,
+        [dist.unlockPoints, dist.completionPoints, dist.maxSpeedBonus, dist.points, row.id]
+      );
+    }
+  }
+  return {
+    driver: "postgres",
+    async listStartups(includeInactive) {
+      const sql = includeInactive ? "SELECT * FROM startups ORDER BY id ASC" : "SELECT * FROM startups WHERE active = TRUE ORDER BY id ASC";
+      const { rows } = await runQuery(sql, [], true);
+      return rows.map(mapPgStartupRow);
+    },
+    async createStartup(payload) {
+      const newId = `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const { rows } = await runQuery(
+        `
+          INSERT INTO startups (
+            id, event_id, name, short_name, tagline, description, category,
+            solution_presentation, booth_number, logo_text, available_points,
+            active, is_configurable_guest, website
+          ) VALUES ($1, 'default', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+          RETURNING *
+        `,
+        [
+          newId,
+          payload.name,
+          payload.shortName || payload.name,
+          payload.tagline || "",
+          payload.description || "",
+          payload.category || "Ecossistema",
+          payload.solutionPresentation || "",
+          payload.boothNumber || "Pavilh\xE3o Inova\xE7\xE3o",
+          payload.logoText || "START",
+          toSafeNumber(payload.availablePoints, 500),
+          payload.active === false ? false : true,
+          Boolean(payload.isConfigurableGuest),
+          payload.website || null
+        ]
+      );
+      return mapPgStartupRow(rows[0]);
+    },
+    async updateStartup(id, u) {
+      return runTx(async (client) => {
+        const existingRes = await client.query(
+          "SELECT * FROM startups WHERE id = $1 FOR UPDATE",
+          [id]
+        );
+        const existingRow = existingRes.rows[0];
+        if (!existingRow) {
+          return { ok: false, httpStatus: 404, error: "Startup n\xE3o encontrada" };
+        }
+        const current = mapPgStartupRow(existingRow);
+        await client.query(
+          `
+            UPDATE startups
+            SET name = $1, short_name = $2, tagline = $3, description = $4,
+                category = $5, solution_presentation = $6, booth_number = $7,
+                logo_text = $8, available_points = $9, active = $10
+            WHERE id = $11
+          `,
+          [
+            u.name ?? current.name,
+            u.shortName ?? current.shortName,
+            u.tagline ?? current.tagline,
+            u.description ?? current.description,
+            u.category ?? current.category,
+            u.solutionPresentation ?? current.solutionPresentation,
+            u.boothNumber ?? current.boothNumber,
+            u.logoText ?? current.logoText,
+            toSafeNumber(u.availablePoints, current.availablePoints),
+            Boolean(u.active ?? current.active),
+            id
+          ]
+        );
+        const allRes = await client.query(
+          "SELECT * FROM startups ORDER BY id ASC"
+        );
+        return { ok: true, httpStatus: 200, data: allRes.rows.map(mapPgStartupRow) };
+      });
+    },
+    async toggleStartupActive(id) {
+      return runTx(async (client) => {
+        await client.query("UPDATE startups SET active = NOT active WHERE id = $1", [id]);
+        const allRes = await client.query(
+          "SELECT * FROM startups ORDER BY id ASC"
+        );
+        return { ok: true, httpStatus: 200, data: allRes.rows.map(mapPgStartupRow) };
+      });
+    },
+    async deleteStartup(id) {
+      try {
+        return await runTx(async (client) => {
+          const refRes = await client.query(
+            `SELECT (
+               (SELECT COUNT(*) FROM missions WHERE startup_id = $1) +
+               (SELECT COUNT(*) FROM mission_completions WHERE startup_id = $1) +
+               (SELECT COUNT(*) FROM qr_codes WHERE startup_id = $1)
+             ) AS total`,
+            [id]
+          );
+          if (toSafeNumber(refRes.rows[0]?.total, 0) > 0) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: "STARTUP_IN_USE",
+              error: "N\xE3o \xE9 poss\xEDvel excluir esta startup pois existem miss\xF5es, QR Codes ou registros hist\xF3ricos vinculados. Desative a startup em vez de exclu\xED-la."
+            };
+          }
+          await client.query("DELETE FROM startups WHERE id = $1", [id]);
+          const allRes = await client.query(
+            "SELECT * FROM startups ORDER BY id ASC"
+          );
+          return { ok: true, httpStatus: 200, data: allRes.rows.map(mapPgStartupRow) };
+        });
+      } catch (err) {
+        if (isPgFkViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "STARTUP_IN_USE",
+            error: "N\xE3o \xE9 poss\xEDvel excluir esta startup pois existem miss\xF5es, QR Codes ou registros hist\xF3ricos vinculados. Desative a startup em vez de exclu\xED-la."
+          };
+        }
+        throw err;
+      }
+    },
+    async listAllMissions() {
+      const { rows } = await runQuery(
+        `SELECT * FROM missions
+         ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, id ASC`,
+        [],
+        true
+      );
+      return rows.map(mapPgMissionRow);
+    },
+    async listActiveMissions() {
+      const { rows } = await runQuery(
+        `SELECT * FROM missions
+         WHERE active = TRUE
+         ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, id ASC`,
+        [],
+        true
+      );
+      return rows.map(mapPgMissionRow);
+    },
+    async toggleMissionActive(id) {
+      return runTx(async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock($1)", [
+          CIRCUIT_STRUCTURAL_ADVISORY_LOCK_KEY
+        ]);
+        const res = await client.query("SELECT id, active, sequence_order FROM missions WHERE id = $1 FOR UPDATE", [id]);
+        const row = res.rows[0];
+        if (!row) {
+          return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada" };
+        }
+        const isOfficial = row.sequence_order !== null && row.sequence_order !== void 0;
+        if (isOfficial && await hasOfficialCircuitStartedPg(client)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "CIRCUIT_LOCKED",
+            error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido ativar ou desativar miss\xF5es oficiais."
+          };
+        }
+        const nextActive = !toBool(row.active, false);
+        const nextSeqOrder = !nextActive && isOfficial ? null : row.sequence_order;
+        await client.query(
+          "UPDATE missions SET active = $1, sequence_order = $2 WHERE id = $3",
+          [nextActive, nextSeqOrder, id]
+        );
+        const officialCountRes = await client.query(
+          "SELECT COUNT(*) AS count FROM missions WHERE active = TRUE AND sequence_order IS NOT NULL"
+        );
+        if (toSafeNumber(officialCountRes.rows[0]?.count, 0) > 0) {
+          await compactCircuitSequencesPg(client);
+          await recalculateCircuitMissionPointsPg(client);
+        }
+        const allRes = await client.query(
+          `SELECT * FROM missions
+           ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, id ASC`
+        );
+        return { ok: true, httpStatus: 200, data: allRes.rows.map(mapPgMissionRow) };
+      });
+    },
+    async getEventSettings() {
+      const { rows } = await runQuery(
+        "SELECT * FROM event_settings WHERE id = 1 LIMIT 1",
+        [],
+        true
+      );
+      if (!rows[0]) return null;
+      const activeTimerRes = await runQuery(
+        "SELECT timer_enabled FROM missions WHERE active = TRUE",
+        [],
+        true
+      );
+      return mapPgEventSettingsRow(
+        rows[0],
+        activeTimerRes.rows.map((r) => r.timer_enabled)
+      );
+    },
+    async updateEventSettings(u, nowMs = Date.now()) {
+      return runTx(async (client) => {
+        const res = await client.query(
+          "SELECT * FROM event_settings WHERE id = 1 FOR UPDATE"
+        );
+        const row = res.rows[0];
+        if (!row) {
+          return { ok: false, httpStatus: 404, error: "Configura\xE7\xF5es do evento n\xE3o encontradas." };
+        }
+        const current = mapPgEventSettingsRow(row);
+        const currentDefaultTimer = toSafeNumber(row.default_mission_timer_minutes, 5);
+        const defaultTimer = u.defaultMissionTimerMinutes !== void 0 ? Math.max(
+          MIN_MISSION_TIMER_MINUTES_CFG,
+          Math.min(
+            MAX_MISSION_TIMER_MINUTES_CFG,
+            Math.trunc(toSafeNumber(u.defaultMissionTimerMinutes, currentDefaultTimer))
+          )
+        ) : currentDefaultTimer;
+        if (defaultTimer !== currentDefaultTimer && await hasActiveDefaultMissionTimerPg(client, nowMs)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "MISSION_TIMER_IN_PROGRESS",
+            error: "H\xE1 participante(s) com cron\xF4metro em andamento em miss\xE3o oficial que utiliza o tempo padr\xE3o global. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo padr\xE3o."
+          };
+        }
+        const updatedRes = await client.query(
+          `
+            UPDATE event_settings
+            SET event_name = $1, dates = $2, location = $3, city = $4,
+                description = $5, active_period = $6, scoring_rules_json = $7::jsonb,
+                tie_breaker_criteria_json = $8::jsonb, rewards_enabled = $9,
+                rewards_description = $10, default_mission_timer_minutes = $11
+            WHERE id = 1
+            RETURNING *
+          `,
+          [
+            u.eventName ?? current.eventName,
+            u.dates ?? current.dates,
+            u.location ?? current.location,
+            u.city ?? current.city,
+            u.description ?? current.description,
+            u.activePeriod ?? current.activePeriod,
+            JSON.stringify(u.scoringRules ?? current.scoringRules),
+            JSON.stringify(u.tieBreakerCriteria ?? current.tieBreakerCriteria),
+            Boolean(u.rewardsEnabled ?? current.rewardsEnabled),
+            u.rewardsDescription ?? current.rewardsDescription,
+            defaultTimer
+          ]
+        );
+        return { ok: true, httpStatus: 200, data: mapPgEventSettingsRow(updatedRes.rows[0]) };
+      });
+    },
+    async listGovernancePlans() {
+      const { rows } = await runQuery(
+        "SELECT * FROM governance_plans ORDER BY code ASC",
+        [],
+        true
+      );
+      return rows.map(mapPgGovernancePlanRow);
+    },
+    async updateGovernancePlan(id, u) {
+      return runTx(async (client) => {
+        const res = await client.query(
+          "SELECT * FROM governance_plans WHERE id = $1 FOR UPDATE",
+          [id]
+        );
+        const row = res.rows[0];
+        if (!row) {
+          return { ok: false, httpStatus: 404, error: "Plano de governan\xE7a n\xE3o encontrado" };
+        }
+        const current = mapPgGovernancePlanRow(row);
+        await client.query(
+          `
+            UPDATE governance_plans
+            SET name = $1, objective = $2, description = $3, responsible = $4,
+                indicators = $5, status = $6, related_documents_json = $7::jsonb
+            WHERE id = $8
+          `,
+          [
+            u.name ?? current.name,
+            u.objective ?? current.objective,
+            u.description ?? current.description,
+            u.responsible ?? current.responsible,
+            u.indicators ?? current.indicators,
+            u.status ?? current.status,
+            JSON.stringify(u.relatedDocuments ?? current.relatedDocuments),
+            id
+          ]
+        );
+        const allRes = await client.query(
+          "SELECT * FROM governance_plans ORDER BY code ASC"
+        );
+        return { ok: true, httpStatus: 200, data: allRes.rows.map(mapPgGovernancePlanRow) };
+      });
+    },
+    async listAdminUsers(roleFilter) {
+      const { rows } = roleFilter ? await runQuery(
+        "SELECT * FROM participants WHERE UPPER(role) = $1 ORDER BY LOWER(name) ASC",
+        [roleFilter],
+        true
+      ) : await runQuery(
+        `SELECT * FROM participants
+             ORDER BY CASE UPPER(role) WHEN 'ADMIN' THEN 1 WHEN 'STARTUP' THEN 2 ELSE 3 END, LOWER(name) ASC`,
+        [],
+        true
+      );
+      return rows.map(mapPgParticipantRow2);
+    },
+    async createAdminUser(body) {
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      const nickname = typeof body.nickname === "string" && body.nickname.trim().length > 0 ? body.nickname.trim() : name.split(/\s+/)[0] || "Usu\xE1rio";
+      const role = normalizeAdminUserRoleValue(body.role);
+      const status = typeof body.status === "string" && ALLOWED_ADMIN_USER_STATUSES.has(body.status) ? body.status : "Ativo";
+      const password = typeof body.password === "string" ? body.password : "";
+      const phone = typeof body.phone === "string" && body.phone.trim() ? body.phone.trim() : null;
+      let startupId = typeof body.startupId === "string" && body.startupId.trim().length > 0 ? body.startupId.trim() : null;
+      if (name.length < 2) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Informe um nome v\xE1lido (m\xEDnimo 2 caracteres)."
+        };
+      }
+      if (!EMAIL_VALIDATION_REGEX.test(email)) {
+        return { ok: false, httpStatus: 400, error: "Informe um e-mail v\xE1lido." };
+      }
+      if (!role) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Perfil inv\xE1lido. Use ADMIN, STARTUP ou PARTICIPANT."
+        };
+      }
+      if (password.length < MIN_ADMIN_USER_PASSWORD_LENGTH) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: `A senha inicial deve conter no m\xEDnimo ${MIN_ADMIN_USER_PASSWORD_LENGTH} caracteres.`
+        };
+      }
+      if (role === "STARTUP" && !startupId) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Selecione a startup vinculada para o perfil STARTUP."
+        };
+      }
+      if (role !== "STARTUP") {
+        startupId = null;
+      }
+      const id = `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const avatar = computeUserInitials(name);
+      const passwordHash = hashPassword(password);
+      const registeredAt = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      try {
+        return await runTx(async (client) => {
+          if (role === "STARTUP" && startupId) {
+            const stRes = await client.query(
+              "SELECT id FROM startups WHERE id = $1 LIMIT 1",
+              [startupId]
+            );
+            if (!stRes.rows[0]) {
+              return { ok: false, httpStatus: 400, error: "Startup selecionada n\xE3o encontrada." };
+            }
+          }
+          const emailRes = await client.query(
+            "SELECT id FROM participants WHERE LOWER(email) = $1 LIMIT 1",
+            [email]
+          );
+          if (emailRes.rows[0]) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: "J\xE1 existe uma conta cadastrada com este e-mail."
+            };
+          }
+          const insertedRes = await client.query(
+            `
+              INSERT INTO participants (
+                id, event_id, name, nickname, email, phone, password_hash, role, startup_id, avatar,
+                points, ranking_position, completed_missions_count, visited_startups_json,
+                registered_at, status, show_nickname_in_public_ranking,
+                allow_activity_notifications, share_startup_interests, is_current_session
+              ) VALUES (
+                $1, 'default', $2, $3, $4, $5, $6, $7, $8, $9,
+                0, 999, 0, '[]'::jsonb,
+                $10, $11, TRUE,
+                TRUE, FALSE, FALSE
+              )
+              RETURNING *
+            `,
+            [id, name, nickname, email, phone, passwordHash, role, startupId, avatar, registeredAt, status]
+          );
+          return { ok: true, httpStatus: 201, data: mapPgParticipantRow2(insertedRes.rows[0]) };
+        });
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            error: "J\xE1 existe uma conta cadastrada com este e-mail."
+          };
+        }
+        throw err;
+      }
+    },
+    async updateAdminUser(id, actorUserId, body) {
+      try {
+        return await runTx(async (client) => {
+          const existingRes = await client.query(
+            "SELECT * FROM participants WHERE id = $1 FOR UPDATE",
+            [id]
+          );
+          const existing = existingRes.rows[0];
+          if (!existing) {
+            return { ok: false, httpStatus: 404, error: "Usu\xE1rio n\xE3o encontrado." };
+          }
+          const currentRole = normalizeAdminUserRoleValue(existing.role) || "PARTICIPANT";
+          const nextRole = body.role !== void 0 ? normalizeAdminUserRoleValue(body.role) : currentRole;
+          if (!nextRole) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: "Perfil inv\xE1lido. Use ADMIN, STARTUP ou PARTICIPANT."
+            };
+          }
+          const nextStatus = body.status !== void 0 ? ALLOWED_ADMIN_USER_STATUSES.has(body.status) ? body.status : null : String(existing.status || "Ativo");
+          if (!nextStatus) {
+            return { ok: false, httpStatus: 400, error: "Status inv\xE1lido." };
+          }
+          const isSelf = actorUserId === id;
+          if (isSelf && (nextRole !== "ADMIN" || nextStatus !== "Ativo")) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: "Voc\xEA n\xE3o pode remover seu pr\xF3prio perfil de administrador nem desativar sua conta."
+            };
+          }
+          if (currentRole === "ADMIN" && (nextRole !== "ADMIN" || nextStatus !== "Ativo")) {
+            const adminCntRes = await client.query(
+              "SELECT COUNT(*) AS cnt FROM participants WHERE UPPER(role) = 'ADMIN' AND status = 'Ativo' AND id != $1",
+              [id]
+            );
+            if (toSafeNumber(adminCntRes.rows[0]?.cnt, 0) === 0) {
+              return {
+                ok: false,
+                httpStatus: 400,
+                error: "N\xE3o \xE9 poss\xEDvel alterar ou desativar o \xFAnico administrador ativo do sistema."
+              };
+            }
+          }
+          const nextName = body.name !== void 0 ? String(body.name).trim() : String(existing.name || "");
+          const nextNickname = body.nickname !== void 0 && String(body.nickname).trim().length > 0 ? String(body.nickname).trim() : String(existing.nickname || nextName.split(/\s+/)[0] || "Usu\xE1rio");
+          const nextEmail = body.email !== void 0 ? String(body.email).trim().toLowerCase() : String(existing.email || "").toLowerCase();
+          const nextPhone = body.phone !== void 0 ? body.phone && String(body.phone).trim() ? String(body.phone).trim() : null : existing.phone ? String(existing.phone) : null;
+          if (nextName.length < 2) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: "Informe um nome v\xE1lido (m\xEDnimo 2 caracteres)."
+            };
+          }
+          if (!EMAIL_VALIDATION_REGEX.test(nextEmail)) {
+            return { ok: false, httpStatus: 400, error: "Informe um e-mail v\xE1lido." };
+          }
+          const dupRes = await client.query(
+            "SELECT id FROM participants WHERE LOWER(email) = $1 AND id != $2 LIMIT 1",
+            [nextEmail, id]
+          );
+          if (dupRes.rows[0]) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: "J\xE1 existe outro usu\xE1rio cadastrado com este e-mail."
+            };
+          }
+          let nextStartupId = body.startupId !== void 0 ? body.startupId && String(body.startupId).trim().length > 0 ? String(body.startupId).trim() : null : existing.startup_id ? String(existing.startup_id) : null;
+          if (nextRole === "STARTUP") {
+            if (!nextStartupId) {
+              return {
+                ok: false,
+                httpStatus: 400,
+                error: "Selecione a startup vinculada para o perfil STARTUP."
+              };
+            }
+            const stRes = await client.query(
+              "SELECT id FROM startups WHERE id = $1 LIMIT 1",
+              [nextStartupId]
+            );
+            if (!stRes.rows[0]) {
+              return { ok: false, httpStatus: 400, error: "Startup selecionada n\xE3o encontrada." };
+            }
+          } else {
+            nextStartupId = null;
+          }
+          let nextPasswordHash = String(existing.password_hash || "");
+          let passwordChanged = false;
+          if (typeof body.password === "string" && body.password.length > 0) {
+            if (body.password.length < MIN_ADMIN_USER_PASSWORD_LENGTH) {
+              return {
+                ok: false,
+                httpStatus: 400,
+                error: `A nova senha deve conter no m\xEDnimo ${MIN_ADMIN_USER_PASSWORD_LENGTH} caracteres.`
+              };
+            }
+            nextPasswordHash = hashPassword(body.password);
+            passwordChanged = true;
+          }
+          const nextAvatar = computeUserInitials(nextName);
+          const updatedRes = await client.query(
+            `
+              UPDATE participants
+              SET name = $1, nickname = $2, email = $3, phone = $4, role = $5,
+                  startup_id = $6, status = $7, avatar = $8, password_hash = $9
+              WHERE id = $10
+              RETURNING *
+            `,
+            [
+              nextName,
+              nextNickname,
+              nextEmail,
+              nextPhone,
+              nextRole,
+              nextStartupId,
+              nextStatus,
+              nextAvatar,
+              nextPasswordHash,
+              id
+            ]
+          );
+          if (passwordChanged || nextRole !== currentRole || nextStatus !== "Ativo") {
+            await client.query("DELETE FROM auth_sessions WHERE user_id = $1", [id]);
+          }
+          return { ok: true, httpStatus: 200, data: mapPgParticipantRow2(updatedRes.rows[0]) };
+        });
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            error: "J\xE1 existe outro usu\xE1rio cadastrado com este e-mail."
+          };
+        }
+        throw err;
+      }
+    },
+    async deleteAdminUser(id, actorUserId) {
+      if (actorUserId === id) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Voc\xEA n\xE3o pode excluir a pr\xF3pria conta logada."
+        };
+      }
+      try {
+        return await runTx(async (client) => {
+          const existingRes = await client.query(
+            "SELECT id, role FROM participants WHERE id = $1 FOR UPDATE",
+            [id]
+          );
+          const existing = existingRes.rows[0];
+          if (!existing) {
+            return { ok: false, httpStatus: 404, error: "Usu\xE1rio n\xE3o encontrado." };
+          }
+          if (String(existing.role).toUpperCase() === "ADMIN") {
+            const adminCntRes = await client.query(
+              "SELECT COUNT(*) AS cnt FROM participants WHERE UPPER(role) = 'ADMIN' AND status = 'Ativo' AND id != $1",
+              [id]
+            );
+            if (toSafeNumber(adminCntRes.rows[0]?.cnt, 0) === 0) {
+              return {
+                ok: false,
+                httpStatus: 400,
+                error: "N\xE3o \xE9 poss\xEDvel excluir o \xFAnico administrador ativo do sistema."
+              };
+            }
+          }
+          await client.query("DELETE FROM auth_sessions WHERE user_id = $1", [id]);
+          await client.query("DELETE FROM participants WHERE id = $1", [id]);
+          return { ok: true, httpStatus: 200, data: { deleted: true, id } };
+        });
+      } catch (err) {
+        if (isPgFkViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "USER_HAS_AUDIT_HISTORY",
+            error: "N\xE3o \xE9 poss\xEDvel excluir este usu\xE1rio pois existem hist\xF3ricos audit\xE1veis vinculados (evid\xEAncias, leituras de QR Code ou transa\xE7\xF5es de pontos). Inative a conta em vez de exclu\xED-la."
+          };
+        }
+        throw err;
+      }
+    }
+  };
+}
+
+// server/repositories/catalogAdmin/catalogAdminRepository.sqlite.ts
+function createSqliteCatalogAdminRepository(targetDb = db) {
+  function countOtherActiveAdmins(excludeUserId) {
+    const row = targetDb.prepare(
+      "SELECT COUNT(*) AS cnt FROM participants WHERE UPPER(role) = 'ADMIN' AND status = 'Ativo' AND id != ?"
+    ).get(excludeUserId);
+    return Number(row?.cnt || 0);
+  }
+  return {
+    driver: "sqlite",
+    async listStartups(includeInactive) {
+      const rows = includeInactive ? targetDb.prepare("SELECT * FROM startups").all() : targetDb.prepare("SELECT * FROM startups WHERE active = 1").all();
+      return rows.map(mapStartupRow);
+    },
+    async createStartup(payload) {
+      const newId = `st-${Date.now()}`;
+      targetDb.prepare(`
+          INSERT INTO startups (
+            id, name, short_name, tagline, description, category,
+            solution_presentation, booth_number, logo_text, available_points,
+            active, is_configurable_guest, website
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+        newId,
+        payload.name,
+        payload.shortName || payload.name,
+        payload.tagline || "",
+        payload.description || "",
+        payload.category || "Ecossistema",
+        payload.solutionPresentation || "",
+        payload.boothNumber || "Pavilh\xE3o Inova\xE7\xE3o",
+        payload.logoText || "START",
+        Number(payload.availablePoints || 500),
+        payload.active === false ? 0 : 1,
+        payload.isConfigurableGuest ? 1 : 0,
+        payload.website || null
+      );
+      const created = targetDb.prepare("SELECT * FROM startups WHERE id = ?").get(newId);
+      return mapStartupRow(created);
+    },
+    async updateStartup(id, u) {
+      const existingRow = targetDb.prepare("SELECT * FROM startups WHERE id = ?").get(id);
+      if (!existingRow) {
+        return { ok: false, httpStatus: 404, error: "Startup n\xE3o encontrada" };
+      }
+      const current = mapStartupRow(existingRow);
+      targetDb.prepare(`
+          UPDATE startups
+          SET name = ?, short_name = ?, tagline = ?, description = ?,
+              category = ?, solution_presentation = ?, booth_number = ?,
+              logo_text = ?, available_points = ?, active = ?
+          WHERE id = ?
+        `).run(
+        u.name ?? current.name,
+        u.shortName ?? current.shortName,
+        u.tagline ?? current.tagline,
+        u.description ?? current.description,
+        u.category ?? current.category,
+        u.solutionPresentation ?? current.solutionPresentation,
+        u.boothNumber ?? current.boothNumber,
+        u.logoText ?? current.logoText,
+        Number(u.availablePoints ?? current.availablePoints),
+        u.active ?? current.active ? 1 : 0,
+        id
+      );
+      const rows = targetDb.prepare("SELECT * FROM startups").all();
+      return { ok: true, httpStatus: 200, data: rows.map(mapStartupRow) };
+    },
+    async toggleStartupActive(id) {
+      targetDb.prepare("UPDATE startups SET active = CASE WHEN active = 1 THEN 0 ELSE 1 END WHERE id = ?").run(id);
+      const rows = targetDb.prepare("SELECT * FROM startups").all();
+      return { ok: true, httpStatus: 200, data: rows.map(mapStartupRow) };
+    },
+    async deleteStartup(id) {
+      targetDb.prepare("DELETE FROM startups WHERE id = ?").run(id);
+      const rows = targetDb.prepare("SELECT * FROM startups").all();
+      return { ok: true, httpStatus: 200, data: rows.map(mapStartupRow) };
+    },
+    async listAllMissions() {
+      const rows = targetDb.prepare(
+        "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
+      ).all();
+      return rows.map(mapMissionRow);
+    },
+    async listActiveMissions() {
+      const rows = targetDb.prepare(
+        "SELECT * FROM missions WHERE active = 1 ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
+      ).all();
+      return rows.map(mapMissionRow);
+    },
+    async toggleMissionActive(id) {
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        const row = targetDb.prepare("SELECT id, active, sequence_order FROM missions WHERE id = ?").get(id);
+        if (!row) {
+          targetDb.exec("ROLLBACK;");
+          return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada" };
+        }
+        const isOfficial = row.sequence_order !== null && row.sequence_order !== void 0;
+        const isStarted = hasOfficialCircuitStartedInDb(targetDb);
+        if (isStarted && isOfficial) {
+          targetDb.exec("ROLLBACK;");
+          return {
+            ok: false,
+            httpStatus: 409,
+            error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido ativar ou desativar miss\xF5es oficiais.",
+            code: "CIRCUIT_LOCKED"
+          };
+        }
+        const newActive = row.active === 1 ? 0 : 1;
+        const newSeqOrder = newActive === 0 && isOfficial ? null : row.sequence_order;
+        targetDb.prepare("UPDATE missions SET active = ?, sequence_order = ? WHERE id = ?").run(newActive, newSeqOrder, id);
+        const hasOfficial = targetDb.prepare(
+          "SELECT COUNT(*) as count FROM missions WHERE active = 1 AND sequence_order IS NOT NULL"
+        ).get();
+        if (hasOfficial.count > 0) {
+          compactCircuitSequencesInDb(targetDb);
+          recalculateCircuitMissionPointsInDb(targetDb);
+        }
+        targetDb.exec("COMMIT;");
+        const rows = targetDb.prepare(
+          "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
+        ).all();
+        return { ok: true, httpStatus: 200, data: rows.map(mapMissionRow) };
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+    },
+    async getEventSettings() {
+      const row = targetDb.prepare("SELECT * FROM event_settings WHERE id = 1").get();
+      return row ? mapEventSettingsRow(row) : null;
+    },
+    async updateEventSettings(u, nowMs = Date.now()) {
+      const row = targetDb.prepare("SELECT * FROM event_settings WHERE id = 1").get();
+      if (!row) {
+        return { ok: false, httpStatus: 404, error: "Configura\xE7\xF5es do evento n\xE3o encontradas." };
+      }
+      const current = mapEventSettingsRow(row);
+      const currentDefaultTimer = Number(row.default_mission_timer_minutes || 5);
+      const defaultTimer = u.defaultMissionTimerMinutes !== void 0 ? Math.max(
+        MIN_MISSION_TIMER_MINUTES_CFG,
+        Math.min(
+          MAX_MISSION_TIMER_MINUTES_CFG,
+          Math.trunc(Number(u.defaultMissionTimerMinutes))
+        )
+      ) : currentDefaultTimer;
+      if (defaultTimer !== currentDefaultTimer && hasActiveInProgressTimerForDefaultMissionsInDb(targetDb, nowMs)) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          error: "H\xE1 participante(s) com cron\xF4metro em andamento em miss\xE3o oficial que utiliza o tempo padr\xE3o global. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo padr\xE3o.",
+          code: "MISSION_TIMER_IN_PROGRESS"
+        };
+      }
+      targetDb.prepare(`
+          UPDATE event_settings
+          SET event_name = ?, dates = ?, location = ?, city = ?,
+              description = ?, active_period = ?, scoring_rules_json = ?,
+              tie_breaker_criteria_json = ?, rewards_enabled = ?, rewards_description = ?,
+              default_mission_timer_minutes = ?
+          WHERE id = 1
+        `).run(
+        u.eventName ?? current.eventName,
+        u.dates ?? current.dates,
+        u.location ?? current.location,
+        u.city ?? current.city,
+        u.description ?? current.description,
+        u.activePeriod ?? current.activePeriod,
+        JSON.stringify(u.scoringRules ?? current.scoringRules),
+        JSON.stringify(u.tieBreakerCriteria ?? current.tieBreakerCriteria),
+        u.rewardsEnabled ?? current.rewardsEnabled ? 1 : 0,
+        u.rewardsDescription ?? current.rewardsDescription,
+        defaultTimer
+      );
+      const updated = targetDb.prepare("SELECT * FROM event_settings WHERE id = 1").get();
+      return { ok: true, httpStatus: 200, data: mapEventSettingsRow(updated) };
+    },
+    async listGovernancePlans() {
+      const rows = targetDb.prepare("SELECT * FROM governance_plans ORDER BY code ASC").all();
+      return rows.map(mapGovernancePlanRow);
+    },
+    async updateGovernancePlan(id, u) {
+      const row = targetDb.prepare("SELECT * FROM governance_plans WHERE id = ?").get(id);
+      if (!row) {
+        return { ok: false, httpStatus: 404, error: "Plano de governan\xE7a n\xE3o encontrado" };
+      }
+      const current = mapGovernancePlanRow(row);
+      targetDb.prepare(`
+          UPDATE governance_plans
+          SET name = ?, objective = ?, description = ?, responsible = ?,
+              indicators = ?, status = ?, related_documents_json = ?
+          WHERE id = ?
+        `).run(
+        u.name ?? current.name,
+        u.objective ?? current.objective,
+        u.description ?? current.description,
+        u.responsible ?? current.responsible,
+        u.indicators ?? current.indicators,
+        u.status ?? current.status,
+        JSON.stringify(u.relatedDocuments ?? current.relatedDocuments),
+        id
+      );
+      const rows = targetDb.prepare("SELECT * FROM governance_plans ORDER BY code ASC").all();
+      return { ok: true, httpStatus: 200, data: rows.map(mapGovernancePlanRow) };
+    },
+    async listAdminUsers(roleFilter) {
+      const rows = roleFilter ? targetDb.prepare("SELECT * FROM participants WHERE UPPER(role) = ? ORDER BY LOWER(name) ASC").all(roleFilter) : targetDb.prepare(
+        `SELECT * FROM participants
+               ORDER BY CASE UPPER(role) WHEN 'ADMIN' THEN 1 WHEN 'STARTUP' THEN 2 ELSE 3 END, LOWER(name) ASC`
+      ).all();
+      return rows.map(mapParticipantRow);
+    },
+    async createAdminUser(body) {
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      const nickname = typeof body.nickname === "string" && body.nickname.trim().length > 0 ? body.nickname.trim() : name.split(/\s+/)[0] || "Usu\xE1rio";
+      const role = normalizeAdminUserRoleValue(body.role);
+      const status = typeof body.status === "string" && ALLOWED_ADMIN_USER_STATUSES.has(body.status) ? body.status : "Ativo";
+      const password = typeof body.password === "string" ? body.password : "";
+      const phone = typeof body.phone === "string" && body.phone.trim() ? body.phone.trim() : null;
+      let startupId = typeof body.startupId === "string" && body.startupId.trim().length > 0 ? body.startupId.trim() : null;
+      if (name.length < 2) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Informe um nome v\xE1lido (m\xEDnimo 2 caracteres)."
+        };
+      }
+      if (!EMAIL_VALIDATION_REGEX.test(email)) {
+        return { ok: false, httpStatus: 400, error: "Informe um e-mail v\xE1lido." };
+      }
+      if (!role) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Perfil inv\xE1lido. Use ADMIN, STARTUP ou PARTICIPANT."
+        };
+      }
+      if (password.length < MIN_ADMIN_USER_PASSWORD_LENGTH) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: `A senha inicial deve conter no m\xEDnimo ${MIN_ADMIN_USER_PASSWORD_LENGTH} caracteres.`
+        };
+      }
+      if (role === "STARTUP") {
+        if (!startupId) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            error: "Selecione a startup vinculada para o perfil STARTUP."
+          };
+        }
+        const startupExists = targetDb.prepare("SELECT id FROM startups WHERE id = ? LIMIT 1").get(startupId);
+        if (!startupExists) {
+          return { ok: false, httpStatus: 400, error: "Startup selecionada n\xE3o encontrada." };
+        }
+      } else {
+        startupId = null;
+      }
+      const emailTaken = targetDb.prepare("SELECT id FROM participants WHERE LOWER(email) = ? LIMIT 1").get(email);
+      if (emailTaken) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          error: "J\xE1 existe uma conta cadastrada com este e-mail."
+        };
+      }
+      const id = `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const avatar = computeUserInitials(name);
+      const passwordHash = hashPassword(password);
+      const registeredAt = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      targetDb.prepare(`
+          INSERT INTO participants (
+            id, name, nickname, email, phone, password_hash, role, startup_id, avatar,
+            points, ranking_position, completed_missions_count, visited_startups_json,
+            registered_at, status, show_nickname_in_public_ranking,
+            allow_activity_notifications, share_startup_interests, is_current_session
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 999, 0, '[]', ?, ?, 1, 1, 0, 0)
+        `).run(
+        id,
+        name,
+        nickname,
+        email,
+        phone,
+        passwordHash,
+        role,
+        startupId,
+        avatar,
+        registeredAt,
+        status
+      );
+      const created = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(id);
+      return { ok: true, httpStatus: 201, data: mapParticipantRow(created) };
+    },
+    async updateAdminUser(id, actorUserId, body) {
+      const existing = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(id);
+      if (!existing) {
+        return { ok: false, httpStatus: 404, error: "Usu\xE1rio n\xE3o encontrado." };
+      }
+      const currentRole = normalizeAdminUserRoleValue(existing.role) || "PARTICIPANT";
+      const nextRole = body.role !== void 0 ? normalizeAdminUserRoleValue(body.role) : currentRole;
+      if (!nextRole) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Perfil inv\xE1lido. Use ADMIN, STARTUP ou PARTICIPANT."
+        };
+      }
+      const nextStatus = body.status !== void 0 ? ALLOWED_ADMIN_USER_STATUSES.has(body.status) ? body.status : null : String(existing.status || "Ativo");
+      if (!nextStatus) {
+        return { ok: false, httpStatus: 400, error: "Status inv\xE1lido." };
+      }
+      const isSelf = actorUserId === id;
+      if (isSelf && (nextRole !== "ADMIN" || nextStatus !== "Ativo")) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Voc\xEA n\xE3o pode remover seu pr\xF3prio perfil de administrador nem desativar sua conta."
+        };
+      }
+      if (currentRole === "ADMIN" && (nextRole !== "ADMIN" || nextStatus !== "Ativo")) {
+        if (countOtherActiveAdmins(id) === 0) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            error: "N\xE3o \xE9 poss\xEDvel alterar ou desativar o \xFAnico administrador ativo do sistema."
+          };
+        }
+      }
+      const nextName = body.name !== void 0 ? String(body.name).trim() : String(existing.name || "");
+      const nextNickname = body.nickname !== void 0 && String(body.nickname).trim().length > 0 ? String(body.nickname).trim() : String(existing.nickname || nextName.split(/\s+/)[0] || "Usu\xE1rio");
+      const nextEmail = body.email !== void 0 ? String(body.email).trim().toLowerCase() : String(existing.email || "").toLowerCase();
+      const nextPhone = body.phone !== void 0 ? body.phone && String(body.phone).trim() ? String(body.phone).trim() : null : existing.phone ? String(existing.phone) : null;
+      if (nextName.length < 2) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Informe um nome v\xE1lido (m\xEDnimo 2 caracteres)."
+        };
+      }
+      if (!EMAIL_VALIDATION_REGEX.test(nextEmail)) {
+        return { ok: false, httpStatus: 400, error: "Informe um e-mail v\xE1lido." };
+      }
+      const duplicateEmail = targetDb.prepare("SELECT id FROM participants WHERE LOWER(email) = ? AND id != ? LIMIT 1").get(nextEmail, id);
+      if (duplicateEmail) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          error: "J\xE1 existe outro usu\xE1rio cadastrado com este e-mail."
+        };
+      }
+      let nextStartupId = body.startupId !== void 0 ? body.startupId && String(body.startupId).trim().length > 0 ? String(body.startupId).trim() : null : existing.startup_id ? String(existing.startup_id) : null;
+      if (nextRole === "STARTUP") {
+        if (!nextStartupId) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            error: "Selecione a startup vinculada para o perfil STARTUP."
+          };
+        }
+        const startupExists = targetDb.prepare("SELECT id FROM startups WHERE id = ? LIMIT 1").get(nextStartupId);
+        if (!startupExists) {
+          return { ok: false, httpStatus: 400, error: "Startup selecionada n\xE3o encontrada." };
+        }
+      } else {
+        nextStartupId = null;
+      }
+      let nextPasswordHash = String(existing.password_hash || "");
+      let passwordChanged = false;
+      if (typeof body.password === "string" && body.password.length > 0) {
+        if (body.password.length < MIN_ADMIN_USER_PASSWORD_LENGTH) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            error: `A nova senha deve conter no m\xEDnimo ${MIN_ADMIN_USER_PASSWORD_LENGTH} caracteres.`
+          };
+        }
+        nextPasswordHash = hashPassword(body.password);
+        passwordChanged = true;
+      }
+      const nextAvatar = computeUserInitials(nextName);
+      targetDb.prepare(`
+          UPDATE participants
+          SET name = ?, nickname = ?, email = ?, phone = ?, role = ?,
+              startup_id = ?, status = ?, avatar = ?, password_hash = ?
+          WHERE id = ?
+        `).run(
+        nextName,
+        nextNickname,
+        nextEmail,
+        nextPhone,
+        nextRole,
+        nextStartupId,
+        nextStatus,
+        nextAvatar,
+        nextPasswordHash,
+        id
+      );
+      if (passwordChanged || nextRole !== currentRole || nextStatus !== "Ativo") {
+        targetDb.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(id);
+      }
+      const updated = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(id);
+      return { ok: true, httpStatus: 200, data: mapParticipantRow(updated) };
+    },
+    async deleteAdminUser(id, actorUserId) {
+      if (actorUserId === id) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Voc\xEA n\xE3o pode excluir a pr\xF3pria conta logada."
+        };
+      }
+      const existing = targetDb.prepare("SELECT id, role FROM participants WHERE id = ? LIMIT 1").get(id);
+      if (!existing) {
+        return { ok: false, httpStatus: 404, error: "Usu\xE1rio n\xE3o encontrado." };
+      }
+      if (String(existing.role).toUpperCase() === "ADMIN" && countOtherActiveAdmins(id) === 0) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "N\xE3o \xE9 poss\xEDvel excluir o \xFAnico administrador ativo do sistema."
+        };
+      }
+      targetDb.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(id);
+      targetDb.prepare("DELETE FROM participants WHERE id = ?").run(id);
+      return { ok: true, httpStatus: 200, data: { deleted: true, id } };
+    }
+  };
+}
+
+// server/repositories/catalogAdmin/catalogAdminRepository.ts
+var cachedSqliteRepo2 = null;
+var cachedPgRepo2 = null;
+function getCatalogAdminRepository(env = process.env) {
+  const driver = resolveDbDriver(env);
+  if (driver === "postgres") {
+    if (!cachedPgRepo2) {
+      cachedPgRepo2 = createPgCatalogAdminRepository(getPgPool(env));
+    }
+    return cachedPgRepo2;
+  }
+  if (!cachedSqliteRepo2) {
+    cachedSqliteRepo2 = createSqliteCatalogAdminRepository();
+  }
+  return cachedSqliteRepo2;
+}
+
+// server/repositories/missionEngine/missionEngineRepository.pg.ts
+var VALID_SCHEMA_REGEX3 = /^[a-z_][a-z0-9_]*$/;
+function validateOptionalSchema3(schemaName) {
+  if (!schemaName) return void 0;
+  if (!VALID_SCHEMA_REGEX3.test(schemaName)) {
+    throw new Error(`INVALID_PG_SCHEMA_NAME: "${schemaName}"`);
+  }
+  return schemaName;
+}
+function mapPgMissionRow2(row) {
+  const rawEvType = row.evidence_type ? String(row.evidence_type) : "";
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    description: String(row.description),
+    startupId: String(row.startup_id),
+    startupName: String(row.startup_name),
+    category: row.category,
+    points: toSafeNumber(row.points, 0),
+    estimatedTime: String(row.estimated_time),
+    status: row.status,
+    period: String(row.period),
+    completionCriteria: String(row.completion_criteria),
+    active: toBool(row.active, true),
+    qrCodeRequired: row.qr_code_required ? String(row.qr_code_required) : void 0,
+    quizQuestions: row.quiz_questions_json ? parseJsonField(row.quiz_questions_json, void 0) : void 0,
+    timerMinutes: row.timer_minutes !== null && row.timer_minutes !== void 0 ? toSafeNumber(row.timer_minutes, MISSION_TIMER_DEFAULT_MINUTES) : null,
+    timerEnabled: row.timer_enabled === void 0 || row.timer_enabled === null ? true : toBool(row.timer_enabled, true),
+    sequenceOrder: row.sequence_order !== null && row.sequence_order !== void 0 ? toSafeNumber(row.sequence_order, 0) : void 0,
+    trackId: row.track_id ? String(row.track_id) : null,
+    relativeWeight: row.relative_weight !== null && row.relative_weight !== void 0 ? toSafeNumber(row.relative_weight, 10) : 10,
+    unlockPoints: row.unlock_points !== null && row.unlock_points !== void 0 ? toSafeNumber(row.unlock_points, 0) : void 0,
+    completionPoints: row.completion_points !== null && row.completion_points !== void 0 ? toSafeNumber(row.completion_points, 0) : void 0,
+    maxSpeedBonus: row.max_speed_bonus !== null && row.max_speed_bonus !== void 0 ? toSafeNumber(row.max_speed_bonus, 0) : void 0,
+    requiresEvidence: toBool(row.requires_evidence, false),
+    evidenceType: VALID_MISSION_EVIDENCE_TYPES.includes(rawEvType) ? rawEvType : void 0,
+    requiredEvidenceCount: Math.max(1, toSafeNumber(row.required_evidence_count, 1)),
+    maxVideoSeconds: row.max_video_seconds !== null && row.max_video_seconds !== void 0 ? toSafeNumber(row.max_video_seconds, 0) : null,
+    allowSharedEvidence: toBool(row.allow_shared_evidence, false),
+    externalLink: row.external_link ? String(row.external_link) : void 0,
+    availableFrom: row.available_from ? String(row.available_from) : null
+  };
+}
+function mapPgParticipantRow3(row, dynamicRank) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    nickname: String(row.nickname),
+    email: String(row.email),
+    phone: row.phone ? String(row.phone) : null,
+    role: normalizeUserRole(row.role),
+    startupId: row.startup_id ? String(row.startup_id) : null,
+    avatar: String(row.avatar),
+    points: toSafeNumber(row.points, 0),
+    rankingPosition: dynamicRank ?? toSafeNumber(row.ranking_position, 0),
+    completedMissionsCount: toSafeNumber(row.completed_missions_count, 0),
+    visitedStartupsIds: parseJsonField(row.visited_startups_json, []),
+    registeredAt: String(row.registered_at),
+    status: row.status,
+    disqualifiedAt: row.disqualified_at ? String(row.disqualified_at) : null,
+    disqualifiedBy: row.disqualified_by ? String(row.disqualified_by) : null,
+    disqualificationReason: row.disqualification_reason ? String(row.disqualification_reason) : null,
+    privacyPreferences: {
+      showNicknameInPublicRanking: toBool(row.show_nickname_in_public_ranking, true),
+      allowActivityNotifications: toBool(row.allow_activity_notifications, true),
+      shareStartupInterests: toBool(row.share_startup_interests, false)
+    },
+    imagePublicityConsent: toBool(row.image_publicity_consent, false),
+    imagePublicityConsentUpdatedAt: row.image_publicity_consent_updated_at ? String(row.image_publicity_consent_updated_at) : null,
+    imagePublicityConsentVersion: row.image_publicity_consent_version ? String(row.image_publicity_consent_version) : null,
+    privacyNoticeAccepted: toBool(row.privacy_notice_accepted, false),
+    privacyNoticeAcceptedAt: row.privacy_notice_accepted_at ? String(row.privacy_notice_accepted_at) : null,
+    privacyNoticeVersion: row.privacy_notice_version ? String(row.privacy_notice_version) : null
+  };
+}
+function createPgMissionEngineRepository(pool, options = {}) {
+  const schemaName = validateOptionalSchema3(options.schemaName);
+  async function runTx(fn, txOptions) {
+    return withPgTransaction(
+      pool,
+      async (client) => {
+        if (schemaName) {
+          await client.query(`SET LOCAL search_path TO "${schemaName}"`);
+        }
+        return fn(client);
+      },
+      txOptions
+    );
+  }
+  async function acquireCircuitStructuralLock(client) {
+    await client.query("SELECT pg_advisory_xact_lock($1)", [CIRCUIT_STRUCTURAL_ADVISORY_LOCK_KEY]);
+  }
+  async function acquireCircuitSharedLock(client) {
+    await client.query("SELECT pg_advisory_xact_lock_shared($1)", [
+      CIRCUIT_STRUCTURAL_ADVISORY_LOCK_KEY
+    ]);
+  }
+  async function computeDynamicRankingPositionPg(client, points, completedCount, registeredAt) {
+    const res = await client.query(
+      `SELECT COUNT(*) AS ahead
+       FROM participants
+       WHERE UPPER(role) = 'PARTICIPANT'
+         AND (
+           points > $1
+           OR (points = $1 AND completed_missions_count > $2)
+           OR (points = $1 AND completed_missions_count = $2 AND registered_at < $3)
+         )`,
+      [points, completedCount, registeredAt]
+    );
+    return toSafeNumber(res.rows[0]?.ahead, 0) + 1;
+  }
+  async function isTransactionReversedBySimulationPg(client, participantId, transactionId) {
+    const res = await client.query(
+      "SELECT id FROM points_transactions WHERE event_key = $1 LIMIT 1",
+      [`REVERSAL_SIMULATION:${participantId}:${transactionId}`]
+    );
+    return Boolean(res.rows[0]);
+  }
+  async function findActiveTransactionByEventKeysPg(client, participantId, eventKeys) {
+    for (const key of eventKeys) {
+      const res = await client.query("SELECT id, points_delta, event_key FROM points_transactions WHERE event_key = $1 LIMIT 1", [
+        key
+      ]);
+      const tx = res.rows[0];
+      if (tx && !await isTransactionReversedBySimulationPg(client, participantId, tx.id)) {
+        return {
+          id: tx.id,
+          points_delta: toSafeNumber(tx.points_delta, 0),
+          event_key: tx.event_key
+        };
+      }
+    }
+    return void 0;
+  }
+  async function resolveNextIdempotentEventKeyPg(client, participantId, baseEventKey, postReversalEventKey = `${baseEventKey}:POST_SIM_REV`) {
+    const res = await client.query(
+      "SELECT id FROM points_transactions WHERE event_key = $1 LIMIT 1",
+      [baseEventKey]
+    );
+    const existingBase = res.rows[0];
+    if (existingBase && await isTransactionReversedBySimulationPg(client, participantId, existingBase.id)) {
+      return postReversalEventKey;
+    }
+    return baseEventKey;
+  }
+  async function isEventTimersEnabledPg(client) {
+    const sRes = await client.query(
+      "SELECT * FROM event_settings WHERE id = 1 LIMIT 1"
+    );
+    return resolveEventTimersEnabled({ eventSettingsRow: sRes.rows[0] });
+  }
+  async function getMissionConfiguredDurationSecondsPg(client, missionId) {
+    if (!await isEventTimersEnabledPg(client)) {
+      return 0;
+    }
+    const mRes = await client.query("SELECT timer_minutes, timer_enabled FROM missions WHERE id = $1 LIMIT 1", [missionId]);
+    const missionRow = mRes.rows[0];
+    if (missionRow && missionRow.timer_enabled !== null && !toBool(missionRow.timer_enabled, true)) {
+      return 0;
+    }
+    if (missionRow && missionRow.timer_minutes !== null && missionRow.timer_minutes !== void 0) {
+      const min = Math.max(
+        MISSION_TIMER_MIN_MINUTES,
+        Math.min(
+          MISSION_TIMER_MAX_MINUTES,
+          Math.trunc(toSafeNumber(missionRow.timer_minutes, MISSION_TIMER_DEFAULT_MINUTES))
+        )
+      );
+      return min * 60;
+    }
+    const sRes = await client.query(
+      "SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 LIMIT 1"
+    );
+    const rawGlobal = sRes.rows[0]?.default_mission_timer_minutes;
+    const globalMin = rawGlobal !== null && rawGlobal !== void 0 ? Math.max(
+      MISSION_TIMER_MIN_MINUTES,
+      Math.min(
+        MISSION_TIMER_MAX_MINUTES,
+        Math.trunc(toSafeNumber(rawGlobal, MISSION_TIMER_DEFAULT_MINUTES))
+      )
+    ) : MISSION_TIMER_DEFAULT_MINUTES;
+    return globalMin * 60;
+  }
+  async function ensureFirstMissionUnlockedPg(client, participantId, nowMs = Date.now()) {
+    const partRes = await client.query(
+      "SELECT id FROM participants WHERE id = $1 AND UPPER(role) = 'PARTICIPANT' LIMIT 1",
+      [participantId]
+    );
+    if (!partRes.rows[0]) return;
+    const seqRes = await client.query(`
+      SELECT id, sequence_order
+      FROM missions
+      WHERE sequence_order IS NOT NULL AND active = TRUE
+      ORDER BY COALESCE(track_id, 'default') ASC, sequence_order ASC, id ASC
+    `);
+    if (seqRes.rows.length === 0) return;
+    for (const mRow of seqRes.rows) {
+      const mId = String(mRow.id);
+      const seqOrder = toSafeNumber(mRow.sequence_order, 0);
+      if (seqOrder === 1) {
+        await client.query(
+          `
+            INSERT INTO participant_missions (
+              id, participant_id, mission_id, sequence_order, status,
+              unlocked_at_ms, unlock_points_awarded, completion_points_awarded,
+              speed_bonus_awarded, total_points_awarded
+            ) VALUES ($1, $2, $3, 1, 'Dispon\xEDvel', $4, 0, 0, 0, 0)
+            ON CONFLICT (participant_id, mission_id) DO UPDATE SET
+              status = CASE
+                WHEN participant_missions.status IN ('Conclu\xEDda', 'Em andamento', 'Aguardando valida\xE7\xE3o')
+                  THEN participant_missions.status
+                ELSE 'Dispon\xEDvel'
+              END,
+              unlocked_at_ms = COALESCE(participant_missions.unlocked_at_ms, EXCLUDED.unlocked_at_ms)
+          `,
+          [`pm-${participantId}-${mId}`, participantId, mId, nowMs]
+        );
+      } else {
+        await client.query(
+          `
+            INSERT INTO participant_missions (
+              id, participant_id, mission_id, sequence_order, status,
+              unlocked_at_ms, unlock_points_awarded, completion_points_awarded,
+              speed_bonus_awarded, total_points_awarded
+            ) VALUES ($1, $2, $3, $4, 'Bloqueada', NULL, 0, 0, 0, 0)
+            ON CONFLICT (participant_id, mission_id) DO NOTHING
+          `,
+          [`pm-${participantId}-${mId}`, participantId, mId, seqOrder]
+        );
+      }
+    }
+  }
+  async function calculateReservedPointsPg(client, participantId) {
+    const partRes = await client.query(
+      "SELECT id, points FROM participants WHERE id = $1 LIMIT 1",
+      [participantId]
+    );
+    const currentPoints = partRes.rows[0] ? toSafeNumber(partRes.rows[0].points, 0) : 0;
+    const seqRes = await client.query(`
+      SELECT id, title, sequence_order, unlock_points, completion_points, max_speed_bonus
+      FROM missions
+      WHERE sequence_order IS NOT NULL AND active = TRUE
+      ORDER BY sequence_order ASC, id ASC
+    `);
+    const pmRes = await client.query(
+      "SELECT * FROM participant_missions WHERE participant_id = $1",
+      [participantId]
+    );
+    const pmByMissionId = /* @__PURE__ */ new Map();
+    for (const pm of pmRes.rows) {
+      pmByMissionId.set(String(pm.mission_id), pm);
+    }
+    let totalReservedPoints = 0;
+    const missionBreakdown = [];
+    for (const m of seqRes.rows) {
+      const pm = pmByMissionId.get(m.id);
+      const seq = toSafeNumber(m.sequence_order, 0);
+      const unlockTx = await findActiveTransactionByEventKeysPg(client, participantId, [
+        `UNLOCK:${participantId}:${m.id}`,
+        `UNLOCK:${participantId}:${m.id}:POST_SIM_REV`
+      ]);
+      const revRes = await client.query(
+        "SELECT id FROM points_transactions WHERE event_key = $1 LIMIT 1",
+        [`REVERSAL:${participantId}:${m.id}`]
+      );
+      const reversalTx = revRes.rows[0];
+      const validatedUnlockTx = await findActiveTransactionByEventKeysPg(client, participantId, [
+        `UNLOCK_VALIDATED:${participantId}:${m.id}`,
+        `UNLOCK_VALIDATED:${participantId}:${m.id}:POST_SIM_REV`
+      ]);
+      const completeTx = await findActiveTransactionByEventKeysPg(client, participantId, [
+        `COMPLETE:${participantId}:${m.id}`,
+        `COMPLETE:${participantId}:${m.id}:POST_SIM_REV`
+      ]);
+      const hasEffectiveUnlockPoints = Boolean(unlockTx) && !Boolean(reversalTx) || Boolean(validatedUnlockTx) || pm !== void 0 && toSafeNumber(pm.unlock_points_awarded, 0) > 0;
+      const isCompleted = Boolean(completeTx) || pm !== void 0 && (String(pm.status) === "Conclu\xEDda" || toSafeNumber(pm.completion_points_awarded, 0) > 0);
+      const remainingUnlock = hasEffectiveUnlockPoints ? 0 : toSafeNumber(m.unlock_points, 0);
+      const remainingCompletion = isCompleted ? 0 : toSafeNumber(m.completion_points, 0);
+      const maxBonus = toSafeNumber(m.max_speed_bonus, 0);
+      const awardedBonus = pm ? toSafeNumber(pm.speed_bonus_awarded, 0) : 0;
+      const remainingSpeedBonus = isCompleted ? 0 : Math.max(0, maxBonus - awardedBonus);
+      const totalMissionReserved = remainingUnlock + remainingCompletion + remainingSpeedBonus;
+      totalReservedPoints += totalMissionReserved;
+      let computedStatus = "Bloqueada";
+      const isAvailableOrUnlocked = seq === 1 || pm !== void 0 && String(pm.status) !== "Bloqueada";
+      if (isCompleted) {
+        computedStatus = "Conclu\xEDda";
+      } else if (isAvailableOrUnlocked) {
+        computedStatus = pm ? String(pm.status) : "Dispon\xEDvel";
+      }
+      missionBreakdown.push({
+        missionId: m.id,
+        sequenceOrder: seq,
+        title: m.title,
+        status: computedStatus,
+        remainingUnlock,
+        remainingCompletion,
+        remainingSpeedBonus,
+        totalMissionReserved
+      });
+    }
+    const freeMargin = Math.max(
+      0,
+      MAX_PARTICIPANT_POINTS_LIMIT - currentPoints - totalReservedPoints
+    );
+    return {
+      participantId,
+      currentPoints,
+      maxPoints: MAX_PARTICIPANT_POINTS_LIMIT,
+      totalReservedPoints,
+      freeMargin,
+      missionBreakdown
+    };
+  }
+  async function creditPointsInTxPg(client, params) {
+    const partRes = await client.query(
+      "SELECT * FROM participants WHERE id = $1 FOR UPDATE",
+      [params.participantId]
+    );
+    const row = partRes.rows[0];
+    if (!row) return null;
+    const participant = mapPgParticipantRow3(row);
+    if (participant.status === "Desclassificado" && params.sourceType !== "Ajuste Administrativo") {
+      return {
+        participant,
+        effectiveDelta: 0,
+        alreadyProcessed: false,
+        disqualified: true
+      };
+    }
+    if (params.eventKey) {
+      const exRes = await client.query(
+        "SELECT id FROM points_transactions WHERE event_key = $1 LIMIT 1",
+        [params.eventKey]
+      );
+      if (exRes.rows[0]) {
+        return {
+          participant,
+          effectiveDelta: 0,
+          alreadyProcessed: true
+        };
+      }
+    }
+    const previousBalance = Math.max(0, Math.min(MAX_PARTICIPANT_POINTS_LIMIT, participant.points));
+    let effectiveDelta = 0;
+    if (params.pointsDelta >= 0) {
+      const remainingCap = Math.max(0, MAX_PARTICIPANT_POINTS_LIMIT - previousBalance);
+      effectiveDelta = Math.min(params.pointsDelta, remainingCap);
+    } else {
+      effectiveDelta = Math.max(params.pointsDelta, -previousBalance);
+    }
+    const newBalance = previousBalance + effectiveDelta;
+    const newMissionCount = params.incrementMissionCount ? participant.completedMissionsCount + 1 : participant.completedMissionsCount;
+    const visitedStartups = params.visitedStartupId && !participant.visitedStartupsIds.includes(params.visitedStartupId) ? [...participant.visitedStartupsIds, params.visitedStartupId] : participant.visitedStartupsIds;
+    const nowMs = params.nowMs ?? Date.now();
+    const nowStr = new Date(nowMs).toLocaleString("pt-BR", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+    const updatedRes = await client.query(
+      `
+        UPDATE participants
+        SET points = $1,
+            completed_missions_count = $2,
+            visited_startups_json = $3::jsonb
+        WHERE id = $4
+        RETURNING *
+      `,
+      [newBalance, newMissionCount, JSON.stringify(visitedStartups), participant.id]
+    );
+    const txId = `tx-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+    await client.query(
+      `
+        INSERT INTO points_transactions (
+          id, event_id, participant_id, participant_name, source_type, source_title,
+          points_delta, previous_balance, new_balance, created_at, created_at_ms,
+          event_key, mission_id, source_completion_id
+        ) VALUES ($1, 'default', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      `,
+      [
+        txId,
+        participant.id,
+        participant.name,
+        params.sourceType,
+        params.sourceTitle,
+        effectiveDelta,
+        previousBalance,
+        newBalance,
+        nowStr,
+        nowMs,
+        params.eventKey || null,
+        params.missionId || null,
+        params.sourceCompletionId || null
+      ]
+    );
+    const updatedRow = updatedRes.rows[0];
+    const dynRank = await computeDynamicRankingPositionPg(
+      client,
+      newBalance,
+      newMissionCount,
+      String(updatedRow.registered_at)
+    );
+    return {
+      participant: mapPgParticipantRow3(updatedRow, dynRank),
+      effectiveDelta,
+      alreadyProcessed: false
+    };
+  }
+  async function buildParticipantMissionsPg(client, participantId, nowMs) {
+    const partRes = await client.query(
+      "SELECT * FROM participants WHERE id = $1 LIMIT 1",
+      [participantId]
+    );
+    const partRow = partRes.rows[0];
+    if (!partRow) return [];
+    const participant = mapPgParticipantRow3(partRow);
+    if (participant.role === "PARTICIPANT") {
+      await ensureFirstMissionUnlockedPg(client, participant.id, nowMs);
+    }
+    const baseRes = await client.query(
+      "SELECT * FROM missions WHERE sequence_order IS NOT NULL AND active = TRUE ORDER BY sequence_order ASC, id ASC"
+    );
+    const pmRes = await client.query(
+      "SELECT * FROM participant_missions WHERE participant_id = $1 ORDER BY sequence_order ASC",
+      [participant.id]
+    );
+    const pmByMissionId = /* @__PURE__ */ new Map();
+    for (const r of pmRes.rows) {
+      pmByMissionId.set(String(r.mission_id), r);
+    }
+    const completedTrackSeqs = /* @__PURE__ */ new Set();
+    for (const mRow of baseRes.rows) {
+      const mId = String(mRow.id);
+      const trackKey = String(mRow.track_id || "default");
+      const seq = toSafeNumber(mRow.sequence_order, 0);
+      const pm = pmByMissionId.get(mId);
+      const completeTx = await findActiveTransactionByEventKeysPg(client, participant.id, [
+        `COMPLETE:${participant.id}:${mId}`,
+        `COMPLETE:${participant.id}:${mId}:POST_SIM_REV`
+      ]);
+      if (pm && String(pm.status) === "Conclu\xEDda" || completeTx) {
+        completedTrackSeqs.add(`${trackKey}:${seq}`);
+      }
+    }
+    const officialMapped = [];
+    for (const mRow of baseRes.rows) {
+      const m = mapPgMissionRow2(mRow);
+      const trackKey = String(mRow.track_id || "default");
+      const seq = toSafeNumber(mRow.sequence_order, 0);
+      const pm = pmByMissionId.get(m.id);
+      const isCompleted = completedTrackSeqs.has(`${trackKey}:${seq}`);
+      let computedStatus = "Dispon\xEDvel";
+      if (isCompleted) {
+        computedStatus = "Conclu\xEDda";
+      } else if (seq > 1 && !completedTrackSeqs.has(`${trackKey}:${seq - 1}`)) {
+        computedStatus = "Bloqueada";
+      } else if (checkMissionBeforeAvailableFrom(mRow.available_from, nowMs).blocked) {
+        computedStatus = "Bloqueada";
+      } else {
+        const pmStatus = pm ? String(pm.status) : "Dispon\xEDvel";
+        if (pmStatus === "Aguardando valida\xE7\xE3o") {
+          computedStatus = "Aguardando valida\xE7\xE3o";
+        } else if (pmStatus === "Em andamento") {
+          computedStatus = "Em andamento";
+        } else {
+          computedStatus = "Dispon\xEDvel";
+        }
+      }
+      const isTimerEnabled = isEffectiveMissionTimerEnabled(
+        m.timerEnabled,
+        await isEventTimersEnabledPg(client)
+      );
+      const durationSeconds = !isTimerEnabled ? 0 : pm?.duration_seconds !== null && pm?.duration_seconds !== void 0 ? toSafeNumber(pm.duration_seconds, 0) : await getMissionConfiguredDurationSecondsPg(client, m.id);
+      const startedAtMs = isTimerEnabled && pm?.started_at_ms !== null && pm?.started_at_ms !== void 0 ? toSafeNumber(pm.started_at_ms, 0) : null;
+      const submittedAtMs = pm?.submitted_at_ms !== null && pm?.submitted_at_ms !== void 0 ? toSafeNumber(pm.submitted_at_ms, 0) : null;
+      const targetEndAtMs = !isTimerEnabled ? null : pm?.target_end_at_ms !== null && pm?.target_end_at_ms !== void 0 ? toSafeNumber(pm.target_end_at_ms, 0) : startedAtMs ? startedAtMs + durationSeconds * 1e3 : null;
+      const completedAtMs = pm?.completed_at_ms !== null && pm?.completed_at_ms !== void 0 ? toSafeNumber(pm.completed_at_ms, 0) : null;
+      const speedBonusAwarded = isTimerEnabled ? toSafeNumber(pm?.speed_bonus_awarded, 0) : 0;
+      const rawMaxBonus = toSafeNumber(mRow.max_speed_bonus, 0);
+      const missionMaxBonus = isTimerEnabled && Number.isInteger(rawMaxBonus) && rawMaxBonus >= 0 ? rawMaxBonus : 0;
+      let elapsedSeconds = 0;
+      let remainingSeconds = durationSeconds;
+      let isExpired = false;
+      let potentialSpeedBonus = missionMaxBonus;
+      if (!isTimerEnabled) {
+        elapsedSeconds = 0;
+        remainingSeconds = 0;
+        isExpired = false;
+        potentialSpeedBonus = 0;
+      } else if (isCompleted) {
+        if (startedAtMs && (submittedAtMs || completedAtMs)) {
+          const refEndMs = submittedAtMs ?? completedAtMs;
+          elapsedSeconds = Math.max(0, Math.round((refEndMs - startedAtMs) / 1e3));
+          remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+        } else {
+          elapsedSeconds = toSafeNumber(pm?.elapsed_seconds, 0);
+          remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+        }
+        isExpired = remainingSeconds <= 0;
+        potentialSpeedBonus = 0;
+      } else if (computedStatus === "Aguardando valida\xE7\xE3o" && startedAtMs && submittedAtMs) {
+        elapsedSeconds = Math.max(0, Math.round((submittedAtMs - startedAtMs) / 1e3));
+        remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+        isExpired = remainingSeconds <= 0;
+        potentialSpeedBonus = isExpired || durationSeconds <= 0 ? 0 : Math.max(
+          0,
+          Math.min(
+            missionMaxBonus,
+            Math.round(missionMaxBonus * (remainingSeconds / durationSeconds))
+          )
+        );
+      } else if (startedAtMs && targetEndAtMs) {
+        elapsedSeconds = Math.max(0, Math.round((nowMs - startedAtMs) / 1e3));
+        remainingSeconds = Math.max(0, Math.ceil((targetEndAtMs - nowMs) / 1e3));
+        isExpired = remainingSeconds <= 0;
+        potentialSpeedBonus = isExpired || durationSeconds <= 0 ? 0 : Math.max(
+          0,
+          Math.min(
+            missionMaxBonus,
+            Math.round(missionMaxBonus * (remainingSeconds / durationSeconds))
+          )
+        );
+      }
+      officialMapped.push({
+        ...m,
+        status: computedStatus,
+        durationSeconds,
+        startedAtMs,
+        submittedAtMs,
+        targetEndAtMs,
+        completedAtMs,
+        elapsedSeconds,
+        remainingSeconds,
+        isExpired,
+        potentialSpeedBonus,
+        speedBonusAwarded,
+        serverTimeMs: nowMs
+      });
+    }
+    const extraRes = await client.query(
+      "SELECT * FROM missions WHERE sequence_order IS NULL AND active = TRUE AND requires_evidence = TRUE ORDER BY id ASC"
+    );
+    const extraMapped = [];
+    for (const mRow of extraRes.rows) {
+      const m = mapPgMissionRow2(mRow);
+      const pm = pmByMissionId.get(m.id);
+      const subRes = await client.query(
+        "SELECT status FROM mission_completions WHERE participant_id = $1 AND mission_id = $2 ORDER BY id DESC LIMIT 1",
+        [participant.id, m.id]
+      );
+      const subRow = subRes.rows[0];
+      let computedStatus = "Dispon\xEDvel";
+      if (pm && String(pm.status) === "Conclu\xEDda" || subRow?.status === "Aprovada") {
+        computedStatus = "Conclu\xEDda";
+      } else if (subRow?.status === "Pendente") {
+        computedStatus = "Aguardando valida\xE7\xE3o";
+      }
+      extraMapped.push({
+        ...m,
+        status: computedStatus,
+        serverTimeMs: nowMs
+      });
+    }
+    return [...officialMapped, ...extraMapped];
+  }
+  async function startMissionInTxPg(client, participantId, missionId, nowMs) {
+    await acquireCircuitSharedLock(client);
+    const partRes = await client.query(
+      "SELECT id, status FROM participants WHERE id = $1 FOR UPDATE",
+      [participantId]
+    );
+    const partRow = partRes.rows[0];
+    if (partRow && String(partRow.status) === "Desclassificado") {
+      return {
+        ok: false,
+        httpStatus: 403,
+        errorCode: "PARTICIPANT_DISQUALIFIED",
+        error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+      };
+    }
+    await ensureFirstMissionUnlockedPg(client, participantId, nowMs);
+    const mRes = await client.query(
+      "SELECT * FROM missions WHERE id = $1 LIMIT 1",
+      [missionId]
+    );
+    const missionRow = mRes.rows[0];
+    if (!missionRow || !toBool(missionRow.active, false) || missionRow.sequence_order === null || missionRow.sequence_order === void 0) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        errorCode: "MISSION_NOT_FOUND",
+        error: "Miss\xE3o n\xE3o encontrada ou inativa."
+      };
+    }
+    const seqOrder = toSafeNumber(missionRow.sequence_order, 0);
+    const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+    if (seqOrder > 1) {
+      const prevRes = await client.query(
+        "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = $1 AND sequence_order = $2 AND active = TRUE LIMIT 1",
+        [missionTrackKey, seqOrder - 1]
+      );
+      const prevMission = prevRes.rows[0];
+      if (prevMission) {
+        const prevCompleteTx = await findActiveTransactionByEventKeysPg(client, participantId, [
+          `COMPLETE:${participantId}:${prevMission.id}`,
+          `COMPLETE:${participantId}:${prevMission.id}:POST_SIM_REV`
+        ]);
+        const prevPmRes = await client.query(
+          "SELECT status FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 LIMIT 1",
+          [participantId, prevMission.id]
+        );
+        const prevPm = prevPmRes.rows[0];
+        const isPrevCompleted = Boolean(prevCompleteTx) || prevPm && String(prevPm.status) === "Conclu\xEDda";
+        if (!isPrevCompleted) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            errorCode: "MISSION_LOCKED",
+            error: `Miss\xE3o bloqueada: conclua e aguarde a aprova\xE7\xE3o da Miss\xE3o 0${seqOrder - 1} ("${prevMission.title}") para desbloquear esta miss\xE3o.`
+          };
+        }
+      }
+    }
+    const availabilityCheck = checkMissionBeforeAvailableFrom(missionRow.available_from, nowMs);
+    if (availabilityCheck.blocked) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        errorCode: "MISSION_NOT_AVAILABLE_YET",
+        error: `Esta miss\xE3o estar\xE1 dispon\xEDvel somente a partir do hor\xE1rio autorizado (${availabilityCheck.availableFromIso}).`
+      };
+    }
+    const eventTimersEnabled = await isEventTimersEnabledPg(client);
+    const isTimerEnabled = isEffectiveMissionTimerEnabled(
+      missionRow.timer_enabled,
+      eventTimersEnabled
+    );
+    if (!isTimerEnabled) {
+      const curPmRes2 = await client.query(
+        "SELECT * FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 FOR UPDATE",
+        [participantId, missionId]
+      );
+      const currentPm2 = curPmRes2.rows[0];
+      if (currentPm2 && String(currentPm2.status) === "Conclu\xEDda") {
+        return {
+          ok: false,
+          httpStatus: 409,
+          errorCode: "ALREADY_COMPLETED",
+          error: "Esta miss\xE3o j\xE1 foi conclu\xEDda anteriormente."
+        };
+      }
+      if (currentPm2 && String(currentPm2.status) === "Aguardando valida\xE7\xE3o") {
+        return {
+          ok: false,
+          httpStatus: 409,
+          errorCode: "AWAITING_VALIDATION",
+          error: "Sua evid\xEAncia j\xE1 foi enviada e est\xE1 aguardando an\xE1lise administrativa."
+        };
+      }
+      if (!currentPm2) {
+        const pmId = `pm-${participantId}-${missionId}`;
+        await client.query(
+          `
+            INSERT INTO participant_missions (
+              id, participant_id, mission_id, sequence_order, status,
+              started_at_ms, speed_bonus_awarded
+            ) VALUES ($1, $2, $3, $4, 'Em andamento', NULL, 0)
+            ON CONFLICT (participant_id, mission_id) DO NOTHING
+          `,
+          [pmId, participantId, missionId, seqOrder]
+        );
+      }
+      await client.query(
+        `
+          UPDATE participant_missions
+          SET status = 'Em andamento',
+              started_at_ms = NULL
+          WHERE participant_id = $1
+            AND mission_id = $2
+            AND status IN ('Dispon\xEDvel', 'Em andamento')
+        `,
+        [participantId, missionId]
+      );
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          success: true,
+          missionId,
+          status: "Em andamento",
+          startedAtMs: null,
+          durationSeconds: 0,
+          targetEndAtMs: null,
+          elapsedSeconds: 0,
+          remainingSeconds: 0,
+          isExpired: false,
+          potentialSpeedBonus: 0,
+          serverTimeMs: nowMs
+        }
+      };
+    }
+    const otherRes = await client.query(
+      `
+        SELECT pm.mission_id, pm.target_end_at_ms, m.title
+        FROM participant_missions pm
+        INNER JOIN missions m ON m.id = pm.mission_id
+        WHERE pm.participant_id = $1
+          AND pm.status = 'Em andamento'
+          AND pm.started_at_ms IS NOT NULL
+          AND pm.mission_id != $2
+          AND m.active = TRUE
+        LIMIT 1
+      `,
+      [participantId, missionId]
+    );
+    const otherActivePm = otherRes.rows[0];
+    if (otherActivePm) {
+      const otherTargetEnd = otherActivePm.target_end_at_ms !== null && otherActivePm.target_end_at_ms !== void 0 ? toSafeNumber(otherActivePm.target_end_at_ms, 0) : null;
+      const otherIsStillRunning = otherTargetEnd === null || nowMs < otherTargetEnd;
+      if (otherIsStillRunning) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          errorCode: "ACTIVE_TIMER_CONFLICT",
+          error: `Voc\xEA j\xE1 possui uma miss\xE3o em andamento ("${otherActivePm.title}"). Envie a evid\xEAncia dela antes de iniciar outra miss\xE3o.`
+        };
+      }
+    }
+    const curPmRes = await client.query(
+      "SELECT * FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 FOR UPDATE",
+      [participantId, missionId]
+    );
+    const currentPm = curPmRes.rows[0];
+    if (currentPm && String(currentPm.status) === "Conclu\xEDda") {
+      return {
+        ok: false,
+        httpStatus: 409,
+        errorCode: "ALREADY_COMPLETED",
+        error: "Esta miss\xE3o j\xE1 foi conclu\xEDda anteriormente."
+      };
+    }
+    if (currentPm && String(currentPm.status) === "Aguardando valida\xE7\xE3o") {
+      return {
+        ok: false,
+        httpStatus: 409,
+        errorCode: "AWAITING_VALIDATION",
+        error: "Sua evid\xEAncia j\xE1 foi enviada e est\xE1 aguardando an\xE1lise administrativa."
+      };
+    }
+    const rawBonus = missionRow.max_speed_bonus;
+    if (rawBonus === null || rawBonus === void 0 || !Number.isInteger(Number(rawBonus)) || Number(rawBonus) < 0) {
+      return {
+        ok: false,
+        httpStatus: 500,
+        errorCode: "INVALID_CIRCUIT_SCORING",
+        error: `Erro cont\xE1bil: a miss\xE3o oficial "${missionRow.title}" n\xE3o possui max_speed_bonus din\xE2mico v\xE1lido no banco.`
+      };
+    }
+    const missionMaxBonus = toSafeNumber(rawBonus, 0);
+    const durationSeconds = currentPm?.duration_seconds !== null && currentPm?.duration_seconds !== void 0 ? toSafeNumber(currentPm.duration_seconds, 0) : await getMissionConfiguredDurationSecondsPg(client, missionId);
+    const targetEndAtMs = currentPm?.target_end_at_ms !== null && currentPm?.target_end_at_ms !== void 0 ? toSafeNumber(currentPm.target_end_at_ms, 0) : nowMs + durationSeconds * 1e3;
+    const updRes = await client.query(
+      `
+        UPDATE participant_missions
+        SET status = 'Em andamento',
+            started_at_ms = COALESCE(started_at_ms, $1),
+            duration_seconds = COALESCE(duration_seconds, $2),
+            target_end_at_ms = COALESCE(target_end_at_ms, $3)
+        WHERE participant_id = $4 AND mission_id = $5
+        RETURNING *
+      `,
+      [nowMs, durationSeconds, targetEndAtMs, participantId, missionId]
+    );
+    const updatedPm = updRes.rows[0];
+    const effectiveStartedAtMs = toSafeNumber(updatedPm?.started_at_ms, nowMs);
+    const effectiveDurationSeconds = toSafeNumber(updatedPm?.duration_seconds, durationSeconds);
+    const effectiveTargetEndAtMs = toSafeNumber(updatedPm?.target_end_at_ms, targetEndAtMs);
+    const elapsedSeconds = Math.max(0, Math.round((nowMs - effectiveStartedAtMs) / 1e3));
+    const remainingSeconds = Math.max(0, Math.ceil((effectiveTargetEndAtMs - nowMs) / 1e3));
+    const isExpired = remainingSeconds <= 0;
+    const potentialSpeedBonus = isExpired || effectiveDurationSeconds <= 0 ? 0 : Math.max(
+      0,
+      Math.min(
+        missionMaxBonus,
+        Math.round(missionMaxBonus * (remainingSeconds / effectiveDurationSeconds))
+      )
+    );
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        success: true,
+        missionId,
+        status: "Em andamento",
+        startedAtMs: effectiveStartedAtMs,
+        durationSeconds: effectiveDurationSeconds,
+        targetEndAtMs: effectiveTargetEndAtMs,
+        serverTimeMs: nowMs,
+        elapsedSeconds,
+        remainingSeconds,
+        potentialSpeedBonus,
+        isExpired,
+        message: `Miss\xE3o "${missionRow.title}" iniciada! Tempo de execu\xE7\xE3o: ${Math.round(effectiveDurationSeconds / 60)} min.`
+      }
+    };
+  }
+  async function listAllMissionsPg(client) {
+    const { rows } = await client.query(
+      `SELECT * FROM missions
+       ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, id ASC`
+    );
+    return rows.map(mapPgMissionRow2);
+  }
+  async function hasOfficialCircuitStartedPg(client) {
+    const { rows } = await client.query(`
+      SELECT (
+        (SELECT COUNT(*)
+         FROM participant_missions pm
+         INNER JOIN missions m ON pm.mission_id = m.id
+         WHERE m.sequence_order IS NOT NULL
+           AND (
+             pm.status IN ('Em andamento', 'Aguardando valida\xE7\xE3o', 'Conclu\xEDda')
+             OR pm.started_at_ms IS NOT NULL
+             OR pm.completed_at_ms IS NOT NULL
+           )
+        ) +
+        (SELECT COUNT(*)
+         FROM mission_completions mc
+         INNER JOIN missions m ON mc.mission_id = m.id
+         WHERE m.sequence_order IS NOT NULL
+        ) +
+        (SELECT COUNT(*)
+         FROM points_transactions pt
+         INNER JOIN missions m ON pt.mission_id = m.id
+         WHERE m.sequence_order IS NOT NULL
+        ) +
+        (SELECT COUNT(*)
+         FROM qr_scans qs
+         INNER JOIN qr_codes q ON qs.qr_code_id = q.id
+         INNER JOIN missions m ON q.mission_id = m.id
+         WHERE m.sequence_order IS NOT NULL
+        )
+      ) AS total_activity
+    `);
+    return toSafeNumber(rows[0]?.total_activity, 0) > 0;
+  }
+  async function hasActiveTimerForMissionPg(client, missionId, nowMs) {
+    const { rows } = await client.query(
+      `SELECT COUNT(*) AS count
+       FROM participant_missions pm
+       WHERE pm.mission_id = $1
+         AND pm.status = 'Em andamento'
+         AND pm.started_at_ms IS NOT NULL
+         AND pm.completed_at_ms IS NULL
+         AND (pm.target_end_at_ms IS NULL OR pm.target_end_at_ms > $2)`,
+      [missionId, nowMs]
+    );
+    return toSafeNumber(rows[0]?.count, 0) > 0;
+  }
+  async function hasActiveTimerForDefaultMissionsPg(client, nowMs) {
+    const { rows } = await client.query(
+      `SELECT COUNT(*) AS count
+       FROM participant_missions pm
+       INNER JOIN missions m ON m.id = pm.mission_id
+       WHERE m.active = TRUE
+         AND m.sequence_order IS NOT NULL
+         AND m.timer_minutes IS NULL
+         AND pm.status = 'Em andamento'
+         AND pm.started_at_ms IS NOT NULL
+         AND pm.completed_at_ms IS NULL
+         AND (pm.target_end_at_ms IS NULL OR pm.target_end_at_ms > $1)`,
+      [nowMs]
+    );
+    return toSafeNumber(rows[0]?.count, 0) > 0;
+  }
+  async function compactCircuitSequencesPg(client) {
+    await client.query(
+      "UPDATE missions SET sequence_order = NULL WHERE active = FALSE AND sequence_order IS NOT NULL"
+    );
+    const activeRes = await client.query(`
+      SELECT id, sequence_order, COALESCE(track_id, 'default') AS track_key
+      FROM missions
+      WHERE active = TRUE AND sequence_order IS NOT NULL
+      ORDER BY track_key ASC, sequence_order ASC, id ASC
+      FOR UPDATE
+    `);
+    if (activeRes.rows.length === 0) {
+      return;
+    }
+    const byTrack = /* @__PURE__ */ new Map();
+    for (const row of activeRes.rows) {
+      const list = byTrack.get(row.track_key) || [];
+      list.push({ id: row.id, sequence_order: toSafeNumber(row.sequence_order, 0) });
+      byTrack.set(row.track_key, list);
+    }
+    for (const [, list] of byTrack.entries()) {
+      for (let i = 0; i < list.length; i++) {
+        await client.query("UPDATE missions SET sequence_order = $1 WHERE id = $2", [
+          -(i + 1),
+          list[i].id
+        ]);
+      }
+    }
+    await client.query(
+      "UPDATE missions SET sequence_order = -sequence_order WHERE sequence_order < 0"
+    );
+  }
+  async function recalculateCircuitMissionPointsPg(client) {
+    const candidateRes = await client.query(`
+      SELECT id, title, sequence_order, COALESCE(track_id, 'default') AS track_key,
+             COALESCE(relative_weight, 10) AS relative_weight
+      FROM missions
+      WHERE active = TRUE AND sequence_order IS NOT NULL
+      ORDER BY track_key ASC, sequence_order ASC, id ASC
+    `);
+    const candidateRows = candidateRes.rows;
+    if (candidateRows.length === 0) {
+      throw new Error(
+        "Nenhuma miss\xE3o oficial ativa encontrada no circuito para redistribui\xE7\xE3o de pontua\xE7\xE3o."
+      );
+    }
+    const byTrack = /* @__PURE__ */ new Map();
+    for (const row of candidateRows) {
+      const trackKey = String(row.track_key || "default");
+      const list = byTrack.get(trackKey) || [];
+      list.push(row);
+      byTrack.set(trackKey, list);
+    }
+    for (const [trackKey, trackRows] of byTrack.entries()) {
+      const seenOrders = /* @__PURE__ */ new Set();
+      for (const row of trackRows) {
+        const seq = toSafeNumber(row.sequence_order, -1);
+        if (!Number.isInteger(seq) || seq < 1) {
+          throw new Error(
+            `Ordem sequencial inv\xE1lida detectada na miss\xE3o "${row.title}" (ID: ${row.id}, trilha: ${trackKey}): ${row.sequence_order}. Deve ser um n\xFAmero inteiro positivo.`
+          );
+        }
+        if (seenOrders.has(seq)) {
+          throw new Error(
+            `Ordem sequencial duplicada detectada na trilha "${trackKey}": posi\xE7\xE3o ${seq} utilizada por mais de uma miss\xE3o.`
+          );
+        }
+        seenOrders.add(seq);
+      }
+      for (let i = 0; i < trackRows.length; i++) {
+        const row = trackRows[i];
+        const seq = toSafeNumber(row.sequence_order, -1);
+        const expected = i + 1;
+        if (seq !== expected) {
+          throw new Error(
+            `A sequ\xEAncia da trilha "${trackKey}" n\xE3o \xE9 cont\xEDgua a partir de 1: esperava posi\xE7\xE3o ${expected}, mas encontrou posi\xE7\xE3o ${seq} na miss\xE3o "${row.title}" (ID: ${row.id}).`
+          );
+        }
+      }
+    }
+    const weights = candidateRows.map((row) => {
+      const w = toSafeNumber(row.relative_weight, 10);
+      return Number.isFinite(w) && w > 0 ? w : 10;
+    });
+    const distributions = distributeWeightedCircuitPoints(weights);
+    for (let i = 0; i < candidateRows.length; i++) {
+      const row = candidateRows[i];
+      const dist = distributions[i];
+      await client.query(
+        `
+          UPDATE missions
+          SET unlock_points = $1,
+              completion_points = $2,
+              max_speed_bonus = $3,
+              points = $4
+          WHERE id = $5
+        `,
+        [dist.unlockPoints, dist.completionPoints, dist.maxSpeedBonus, dist.points, row.id]
+      );
+    }
+  }
+  async function readAdminTimersPg(client) {
+    const settingsRes = await client.query(
+      "SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 LIMIT 1"
+    );
+    const defaultTimerMinutes = toSafeNumber(
+      settingsRes.rows[0]?.default_mission_timer_minutes,
+      MISSION_TIMER_DEFAULT_MINUTES
+    );
+    const missionsRes = await client.query(`
+      SELECT id, title, sequence_order, timer_minutes
+      FROM missions
+      WHERE active = TRUE
+      ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, id ASC
+    `);
+    return {
+      defaultTimerMinutes,
+      minMinutes: MISSION_TIMER_MIN_MINUTES,
+      maxMinutes: MISSION_TIMER_MAX_MINUTES,
+      missions: missionsRes.rows.map((m) => {
+        const seqOrder = m.sequence_order !== null && m.sequence_order !== void 0 ? toSafeNumber(m.sequence_order, 0) : null;
+        const timerMin = m.timer_minutes !== null && m.timer_minutes !== void 0 ? toSafeNumber(m.timer_minutes, defaultTimerMinutes) : null;
+        return {
+          id: m.id,
+          title: m.title,
+          sequenceOrder: seqOrder,
+          timerMinutes: timerMin,
+          effectiveTimerMinutes: timerMin !== null ? timerMin : defaultTimerMinutes,
+          source: timerMin !== null ? "individual" : "global"
+        };
+      })
+    };
+  }
+  return {
+    driver: "postgres",
+    async createMission(p) {
+      const isOfficial = p.missionType === "official" || p.missionType !== "extra" && p.sequenceOrder !== null && p.sequenceOrder !== void 0 && p.sequenceOrder !== "";
+      return runTx(async (client) => {
+        await acquireCircuitStructuralLock(client);
+        let sequenceOrder = null;
+        if (isOfficial) {
+          if (await hasOfficialCircuitStartedPg(client)) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: "O circuito oficial j\xE1 foi iniciado por participantes. A cria\xE7\xE3o de novas miss\xF5es oficiais est\xE1 bloqueada.",
+              code: "CIRCUIT_LOCKED"
+            };
+          }
+          const parsedSeq = Number(p.sequenceOrder);
+          if (!Number.isInteger(parsedSeq) || parsedSeq < 1) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: "A ordem sequencial \xE9 obrigat\xF3ria e deve ser um n\xFAmero inteiro positivo para miss\xF5es do circuito oficial.",
+              code: "INVALID_SEQUENCE_ORDER"
+            };
+          }
+          const trackKeyForInsert = p.trackId ? String(p.trackId).trim() : null;
+          const existingSeqRes = await client.query(
+            "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = $1 AND sequence_order = $2 LIMIT 1",
+            [trackKeyForInsert || "default", parsedSeq]
+          );
+          const existingSeq = existingSeqRes.rows[0];
+          if (existingSeq) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: `A posi\xE7\xE3o ${parsedSeq} j\xE1 est\xE1 ocupada pela miss\xE3o "${existingSeq.title}". Escolha outra ordem sequencial.`,
+              code: "SEQUENCE_ORDER_DUPLICATE"
+            };
+          }
+          sequenceOrder = parsedSeq;
+        }
+        const parsedTimerMinutes = p.timerMinutes !== null && p.timerMinutes !== void 0 && p.timerMinutes !== "" ? Math.max(
+          MISSION_TIMER_MIN_MINUTES,
+          Math.min(MISSION_TIMER_MAX_MINUTES, Math.trunc(Number(p.timerMinutes)))
+        ) : null;
+        const parsedRelativeWeight = p.relativeWeight !== null && p.relativeWeight !== void 0 && p.relativeWeight !== "" ? Math.max(1, Math.trunc(Number(p.relativeWeight))) : 10;
+        const parsedMaxVideoSeconds = p.maxVideoSeconds !== null && p.maxVideoSeconds !== void 0 && p.maxVideoSeconds !== "" ? Math.max(1, Math.min(300, Math.trunc(Number(p.maxVideoSeconds)))) : null;
+        const trackIdValue = p.trackId ? String(p.trackId).trim() : null;
+        const allowSharedEvidence = Boolean(p.allowSharedEvidence);
+        const externalLink = p.externalLink ? String(p.externalLink).trim() : null;
+        const points = isOfficial ? 0 : toSafeNumber(p.points, 200);
+        const unlockPoints = 0;
+        const completionPoints = isOfficial ? 0 : points;
+        const maxSpeedBonus = 0;
+        const requiresEvidence = Boolean(p.requiresEvidence);
+        const rawEvidenceType = String(p.evidenceType || "").toLowerCase();
+        const evidenceType = requiresEvidence ? VALID_MISSION_EVIDENCE_TYPES.includes(rawEvidenceType) ? rawEvidenceType : "photo" : null;
+        const newId = `ms-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const isActive = p.active !== false;
+        const timerEnabledVal = p.timerEnabled !== false;
+        const availableFromVal = p.availableFrom && String(p.availableFrom).trim() ? String(p.availableFrom).trim() : null;
+        await client.query(
+          `
+            INSERT INTO missions (
+              id, event_id, title, description, startup_id, startup_name, category,
+              points, estimated_time, status, period, completion_criteria,
+              active, qr_code_required, quiz_questions_json,
+              sequence_order, track_id, relative_weight, timer_minutes,
+              unlock_points, completion_points, max_speed_bonus,
+              requires_evidence, evidence_type, max_video_seconds,
+              allow_shared_evidence, external_link, available_from, timer_enabled
+            ) VALUES (
+              $1, 'default', $2, $3, $4, $5, $6,
+              $7, $8, $9, $10, $11,
+              $12, $13, $14::jsonb,
+              $15, $16, $17, $18,
+              $19, $20, $21,
+              $22, $23, $24,
+              $25, $26, $27, $28
+            )
+          `,
+          [
+            newId,
+            p.title,
+            p.description,
+            p.startupId,
+            p.startupName,
+            p.category,
+            points,
+            p.estimatedTime || "4 min",
+            p.status || "Dispon\xEDvel",
+            p.period || "24 a 26/11/2026",
+            p.completionCriteria || "",
+            isActive,
+            p.qrCodeRequired || null,
+            p.quizQuestions ? JSON.stringify(p.quizQuestions) : null,
+            sequenceOrder,
+            trackIdValue,
+            parsedRelativeWeight,
+            parsedTimerMinutes,
+            unlockPoints,
+            completionPoints,
+            maxSpeedBonus,
+            requiresEvidence,
+            evidenceType,
+            parsedMaxVideoSeconds,
+            allowSharedEvidence,
+            externalLink,
+            availableFromVal,
+            timerEnabledVal
+          ]
+        );
+        if (isOfficial && isActive) {
+          await compactCircuitSequencesPg(client);
+          await recalculateCircuitMissionPointsPg(client);
+        }
+        const createdRes = await client.query(
+          "SELECT * FROM missions WHERE id = $1 LIMIT 1",
+          [newId]
+        );
+        return { ok: true, httpStatus: 201, data: mapPgMissionRow2(createdRes.rows[0]) };
+      });
+    },
+    async updateMission(id, u, nowMs = Date.now()) {
+      return runTx(async (client) => {
+        await acquireCircuitStructuralLock(client);
+        const existingRes = await client.query(
+          "SELECT * FROM missions WHERE id = $1 FOR UPDATE",
+          [id]
+        );
+        const row = existingRes.rows[0];
+        if (!row) {
+          return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada" };
+        }
+        const current = mapPgMissionRow2(row);
+        const currentIsOfficial = current.sequenceOrder !== null && current.sequenceOrder !== void 0;
+        const isStarted = await hasOfficialCircuitStartedPg(client);
+        if (isStarted) {
+          if (currentIsOfficial) {
+            if (u.missionType === "extra" || u.sequenceOrder === null && u.missionType !== "official") {
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido rebaixar uma miss\xE3o oficial para extra.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            if (u.sequenceOrder !== void 0 && u.sequenceOrder !== null && Number(u.sequenceOrder) !== current.sequenceOrder) {
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. A ordem sequencial das miss\xF5es oficiais est\xE1 bloqueada.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            if (u.active !== void 0 && Boolean(u.active) !== Boolean(current.active)) {
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido desativar ou alterar o status ativo de miss\xF5es oficiais.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            let nextOfficialTimerMinutes = current.timerMinutes ?? null;
+            if (u.timerMinutes !== void 0) {
+              const requestedTimerMinutes = u.timerMinutes === null || u.timerMinutes === "" ? null : Math.trunc(Number(u.timerMinutes));
+              if (requestedTimerMinutes !== null && (isNaN(requestedTimerMinutes) || requestedTimerMinutes < MISSION_TIMER_MIN_MINUTES || requestedTimerMinutes > MISSION_TIMER_MAX_MINUTES)) {
+                return {
+                  ok: false,
+                  httpStatus: 400,
+                  error: `O tempo do cron\xF4metro deve ser um n\xFAmero inteiro entre ${MISSION_TIMER_MIN_MINUTES} e ${MISSION_TIMER_MAX_MINUTES} minutos (ou vazio para herdar o padr\xE3o global).`
+                };
+              }
+              if (requestedTimerMinutes !== (current.timerMinutes ?? null)) {
+                if (await hasActiveTimerForMissionPg(client, id, nowMs)) {
+                  return {
+                    ok: false,
+                    httpStatus: 409,
+                    error: "H\xE1 participante(s) com o cron\xF4metro desta miss\xE3o em andamento neste momento. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo.",
+                    code: "MISSION_TIMER_IN_PROGRESS"
+                  };
+                }
+                nextOfficialTimerMinutes = requestedTimerMinutes;
+              }
+            }
+            if (u.completionCriteria !== void 0 && String(u.completionCriteria).trim() !== String(current.completionCriteria).trim()) {
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. Os crit\xE9rios de conclus\xE3o das miss\xF5es oficiais est\xE3o bloqueados.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            if (u.requiresEvidence !== void 0 && Boolean(u.requiresEvidence) !== Boolean(current.requiresEvidence) || u.evidenceType !== void 0 && (u.evidenceType || void 0) !== (current.evidenceType || void 0)) {
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. A configura\xE7\xE3o de evid\xEAncia das miss\xF5es oficiais est\xE1 bloqueada.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            if (u.points !== void 0 && Number(u.points) !== current.points) {
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. A pontua\xE7\xE3o das miss\xF5es oficiais \xE9 gerenciada dinamicamente pelo sistema.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            await client.query(
+              "UPDATE missions SET title = $1, description = $2, timer_minutes = $3 WHERE id = $4",
+              [
+                u.title ?? current.title,
+                u.description ?? current.description,
+                nextOfficialTimerMinutes,
+                id
+              ]
+            );
+            return { ok: true, httpStatus: 200, data: await listAllMissionsPg(client) };
+          } else {
+            const wantsOfficial = u.missionType === "official" || u.sequenceOrder !== void 0 && u.sequenceOrder !== null && u.sequenceOrder !== "";
+            if (wantsOfficial) {
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido promover miss\xF5es extras para o circuito oficial.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            const parsedTimerMinutes2 = u.timerMinutes !== void 0 ? u.timerMinutes !== null && u.timerMinutes !== "" ? Math.max(
+              MISSION_TIMER_MIN_MINUTES,
+              Math.min(MISSION_TIMER_MAX_MINUTES, Math.trunc(Number(u.timerMinutes)))
+            ) : null : current.timerMinutes ?? null;
+            const nextExtraRequiresEvidence = u.requiresEvidence !== void 0 ? Boolean(u.requiresEvidence) : Boolean(current.requiresEvidence);
+            const rawExtraEvType = String(u.evidenceType ?? current.evidenceType ?? "").toLowerCase();
+            const nextExtraEvidenceType = nextExtraRequiresEvidence ? rawExtraEvType === "photo" || rawExtraEvType === "file" || rawExtraEvType === "both" ? rawExtraEvType : "photo" : null;
+            await client.query(
+              `
+                UPDATE missions
+                SET title = $1, description = $2, startup_id = $3, startup_name = $4,
+                    category = $5, points = $6, estimated_time = $7, status = $8,
+                    period = $9, completion_criteria = $10, active = $11,
+                    sequence_order = NULL, timer_minutes = $12,
+                    requires_evidence = $13, evidence_type = $14
+                WHERE id = $15
+              `,
+              [
+                u.title ?? current.title,
+                u.description ?? current.description,
+                u.startupId ?? current.startupId,
+                u.startupName ?? current.startupName,
+                u.category ?? current.category,
+                toSafeNumber(u.points, current.points),
+                u.estimatedTime ?? current.estimatedTime,
+                u.status ?? current.status,
+                u.period ?? current.period,
+                u.completionCriteria ?? current.completionCriteria,
+                Boolean(u.active ?? current.active),
+                parsedTimerMinutes2,
+                nextExtraRequiresEvidence,
+                nextExtraEvidenceType,
+                id
+              ]
+            );
+            return { ok: true, httpStatus: 200, data: await listAllMissionsPg(client) };
+          }
+        }
+        let newSequenceOrder = current.sequenceOrder ?? null;
+        if (u.missionType === "extra") {
+          newSequenceOrder = null;
+        } else if (u.missionType === "official" || u.sequenceOrder !== void 0 && u.sequenceOrder !== null && u.sequenceOrder !== "") {
+          const parsedSeq = Number(u.sequenceOrder);
+          if (!Number.isInteger(parsedSeq) || parsedSeq < 1) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: "A ordem sequencial deve ser um n\xFAmero inteiro positivo para miss\xF5es do circuito oficial.",
+              code: "INVALID_SEQUENCE_ORDER"
+            };
+          }
+          const nextTrackKey = u.trackId !== void 0 ? String(u.trackId || "default") : String(current.trackId || "default");
+          const dupRes = await client.query(
+            "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = $1 AND sequence_order = $2 AND id != $3 LIMIT 1",
+            [nextTrackKey, parsedSeq, id]
+          );
+          const duplicate = dupRes.rows[0];
+          if (duplicate) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: `A posi\xE7\xE3o ${parsedSeq} j\xE1 est\xE1 ocupada pela miss\xE3o "${duplicate.title}". Escolha outra ordem sequencial.`,
+              code: "SEQUENCE_ORDER_DUPLICATE"
+            };
+          }
+          newSequenceOrder = parsedSeq;
+        }
+        const parsedTimerMinutes = u.timerMinutes !== void 0 ? u.timerMinutes !== null && u.timerMinutes !== "" ? Math.max(
+          MISSION_TIMER_MIN_MINUTES,
+          Math.min(MISSION_TIMER_MAX_MINUTES, Math.trunc(Number(u.timerMinutes)))
+        ) : null : current.timerMinutes ?? null;
+        const parsedRelativeWeight = u.relativeWeight !== void 0 && u.relativeWeight !== null && u.relativeWeight !== "" ? Math.max(1, Math.trunc(Number(u.relativeWeight))) : current.relativeWeight ?? 10;
+        const parsedMaxVideoSeconds = u.maxVideoSeconds !== void 0 ? u.maxVideoSeconds !== null && u.maxVideoSeconds !== "" ? Math.max(1, Math.min(300, Math.trunc(Number(u.maxVideoSeconds)))) : null : current.maxVideoSeconds ?? null;
+        const nextTrackId = u.trackId !== void 0 ? u.trackId ? String(u.trackId).trim() : null : current.trackId ?? null;
+        const willBeActive = Boolean(u.active ?? current.active);
+        if (!willBeActive && newSequenceOrder !== null) {
+          newSequenceOrder = null;
+        }
+        const nextRequiresEvidence = u.requiresEvidence !== void 0 ? Boolean(u.requiresEvidence) : Boolean(current.requiresEvidence);
+        const rawNextEvType = String(u.evidenceType ?? current.evidenceType ?? "").toLowerCase();
+        const nextEvidenceType = nextRequiresEvidence ? VALID_MISSION_EVIDENCE_TYPES.includes(rawNextEvType) ? rawNextEvType : "photo" : null;
+        const nextAvailableFrom = u.availableFrom !== void 0 ? u.availableFrom && String(u.availableFrom).trim() ? String(u.availableFrom).trim() : null : current.availableFrom ?? null;
+        const nextTimerEnabled = u.timerEnabled !== void 0 ? u.timerEnabled !== false : current.timerEnabled !== false;
+        await client.query(
+          `
+            UPDATE missions
+            SET title = $1, description = $2, startup_id = $3, startup_name = $4,
+                category = $5, points = $6, estimated_time = $7, status = $8,
+                period = $9, completion_criteria = $10, active = $11,
+                sequence_order = $12, track_id = $13, relative_weight = $14, timer_minutes = $15,
+                requires_evidence = $16, evidence_type = $17, max_video_seconds = $18,
+                available_from = $19, timer_enabled = $20
+            WHERE id = $21
+          `,
+          [
+            u.title ?? current.title,
+            u.description ?? current.description,
+            u.startupId ?? current.startupId,
+            u.startupName ?? current.startupName,
+            u.category ?? current.category,
+            toSafeNumber(u.points, current.points),
+            u.estimatedTime ?? current.estimatedTime,
+            u.status ?? current.status,
+            u.period ?? current.period,
+            u.completionCriteria ?? current.completionCriteria,
+            willBeActive,
+            newSequenceOrder,
+            nextTrackId,
+            parsedRelativeWeight,
+            parsedTimerMinutes,
+            nextRequiresEvidence,
+            nextEvidenceType,
+            parsedMaxVideoSeconds,
+            nextAvailableFrom,
+            nextTimerEnabled,
+            id
+          ]
+        );
+        const officialCountRes = await client.query(
+          "SELECT COUNT(*) AS count FROM missions WHERE active = TRUE AND sequence_order IS NOT NULL"
+        );
+        if (toSafeNumber(officialCountRes.rows[0]?.count, 0) > 0) {
+          await compactCircuitSequencesPg(client);
+          await recalculateCircuitMissionPointsPg(client);
+        }
+        return { ok: true, httpStatus: 200, data: await listAllMissionsPg(client) };
+      });
+    },
+    async deleteMission(id) {
+      try {
+        return await runTx(async (client) => {
+          await acquireCircuitStructuralLock(client);
+          const res = await client.query("SELECT id, active, sequence_order FROM missions WHERE id = $1 FOR UPDATE", [id]);
+          const row = res.rows[0];
+          if (!row) {
+            return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada" };
+          }
+          const isOfficial = row.sequence_order !== null && row.sequence_order !== void 0;
+          if (isOfficial && await hasOfficialCircuitStartedPg(client)) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: "O circuito oficial j\xE1 foi iniciado por participantes. A exclus\xE3o de miss\xF5es oficiais est\xE1 bloqueada.",
+              code: "CIRCUIT_LOCKED"
+            };
+          }
+          await client.query("DELETE FROM missions WHERE id = $1", [id]);
+          if (isOfficial) {
+            await compactCircuitSequencesPg(client);
+            const officialCountRes = await client.query(
+              "SELECT COUNT(*) AS count FROM missions WHERE active = TRUE AND sequence_order IS NOT NULL"
+            );
+            if (toSafeNumber(officialCountRes.rows[0]?.count, 0) > 0) {
+              await recalculateCircuitMissionPointsPg(client);
+            }
+          }
+          return { ok: true, httpStatus: 200, data: await listAllMissionsPg(client) };
+        });
+      } catch (err) {
+        if (isPgFkViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "MISSION_HAS_AUDIT_HISTORY",
+            error: "N\xE3o \xE9 poss\xEDvel excluir esta miss\xE3o pois existem registros hist\xF3ricos audit\xE1veis vinculados (evid\xEAncias ou transa\xE7\xF5es). Desative a miss\xE3o em vez de exclu\xED-la."
+          };
+        }
+        throw err;
+      }
+    },
+    async getAdminTimers() {
+      return runTx((client) => readAdminTimersPg(client), { readOnly: true });
+    },
+    async updateAdminTimers(body, nowMs = Date.now()) {
+      return runTx(async (client) => {
+        await acquireCircuitStructuralLock(client);
+        let pendingDefaultMin = null;
+        if (body.defaultTimerMinutes !== void 0) {
+          const defMin = Math.trunc(Number(body.defaultTimerMinutes));
+          if (isNaN(defMin) || defMin < MISSION_TIMER_MIN_MINUTES || defMin > MISSION_TIMER_MAX_MINUTES) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: `O tempo padr\xE3o deve ser um n\xFAmero inteiro entre ${MISSION_TIMER_MIN_MINUTES} e ${MISSION_TIMER_MAX_MINUTES} minutos.`
+            };
+          }
+          const settingsRes = await client.query("SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 FOR UPDATE");
+          const currentDef = toSafeNumber(
+            settingsRes.rows[0]?.default_mission_timer_minutes,
+            MISSION_TIMER_DEFAULT_MINUTES
+          );
+          if (defMin !== currentDef && await hasActiveTimerForDefaultMissionsPg(client, nowMs)) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: "H\xE1 participante(s) com cron\xF4metro em andamento em miss\xE3o oficial que utiliza o tempo padr\xE3o global. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo padr\xE3o.",
+              code: "MISSION_TIMER_IN_PROGRESS"
+            };
+          }
+          pendingDefaultMin = defMin;
+        }
+        const pendingMissionUpdates = [];
+        if (body.missionTimers && typeof body.missionTimers === "object") {
+          for (const [mId, val] of Object.entries(body.missionTimers)) {
+            const mRes = await client.query(
+              "SELECT id, title, sequence_order, timer_minutes FROM missions WHERE id = $1 FOR UPDATE",
+              [mId]
+            );
+            const mMission = mRes.rows[0];
+            if (!mMission) continue;
+            const isOfficial = mMission.sequence_order !== null && mMission.sequence_order !== void 0;
+            const currentVal = mMission.timer_minutes !== null && mMission.timer_minutes !== void 0 ? toSafeNumber(mMission.timer_minutes, MISSION_TIMER_DEFAULT_MINUTES) : null;
+            const targetVal = val === null || val === void 0 || String(val) === "" ? null : Math.trunc(Number(val));
+            if (isOfficial && targetVal !== currentVal && await hasActiveTimerForMissionPg(client, mId, nowMs)) {
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: `H\xE1 participante(s) com o cron\xF4metro da miss\xE3o "${mMission.title}" em andamento neste momento. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar este tempo.`,
+                code: "MISSION_TIMER_IN_PROGRESS"
+              };
+            }
+            if (targetVal !== null) {
+              if (isNaN(targetVal) || targetVal < MISSION_TIMER_MIN_MINUTES || targetVal > MISSION_TIMER_MAX_MINUTES) {
+                return {
+                  ok: false,
+                  httpStatus: 400,
+                  error: `O tempo individual da miss\xE3o ${mId} deve estar entre ${MISSION_TIMER_MIN_MINUTES} e ${MISSION_TIMER_MAX_MINUTES} minutos (ou nulo para herdar o padr\xE3o global).`
+                };
+              }
+            }
+            pendingMissionUpdates.push({ id: mId, timerMinutes: targetVal });
+          }
+        }
+        if (pendingDefaultMin !== null) {
+          await client.query(
+            "UPDATE event_settings SET default_mission_timer_minutes = $1 WHERE id = 1",
+            [pendingDefaultMin]
+          );
+        }
+        for (const upd of pendingMissionUpdates) {
+          if (upd.timerMinutes === null) {
+            await client.query("UPDATE missions SET timer_minutes = NULL WHERE id = $1", [upd.id]);
+          } else {
+            await client.query("UPDATE missions SET timer_minutes = $1 WHERE id = $2", [
+              upd.timerMinutes,
+              upd.id
+            ]);
+          }
+        }
+        const payload = await readAdminTimersPg(client);
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            success: true,
+            message: "Configura\xE7\xF5es de cron\xF4metro atualizadas com sucesso!",
+            ...payload
+          }
+        };
+      });
+    },
+    // ========================================================================
+    // ETAPA 3.4B — Progresso e Cronômetros (PostgreSQL)
+    // ========================================================================
+    async ensureParticipantFirstMissionUnlocked(participantId) {
+      await runTx(async (client) => {
+        await acquireCircuitSharedLock(client);
+        await client.query("SELECT id FROM participants WHERE id = $1 FOR UPDATE", [participantId]);
+        await ensureFirstMissionUnlockedPg(client, participantId);
+      });
+    },
+    async getMissionConfiguredDurationSeconds(missionId) {
+      return runTx((client) => getMissionConfiguredDurationSecondsPg(client, missionId), {
+        readOnly: true
+      });
+    },
+    async getParticipantMissions(participantId, nowMs = Date.now()) {
+      return runTx(async (client) => {
+        await acquireCircuitSharedLock(client);
+        return buildParticipantMissionsPg(client, participantId, nowMs);
+      });
+    },
+    async startMissionForParticipant(participantId, missionId, nowMs = Date.now()) {
+      return runTx((client) => startMissionInTxPg(client, participantId, missionId, nowMs));
+    },
+    async getMissionTimer(participantId, missionId, nowMs = Date.now()) {
+      return runTx(
+        async (client) => {
+          const pmRes = await client.query(
+            "SELECT * FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 LIMIT 1",
+            [participantId, missionId]
+          );
+          const pm = pmRes.rows[0];
+          const mRes = await client.query(
+            "SELECT * FROM missions WHERE id = $1 LIMIT 1",
+            [missionId]
+          );
+          const missionRow = mRes.rows[0];
+          if (!missionRow) {
+            return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada" };
+          }
+          const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
+          const rawMaxBonus = missionRow.max_speed_bonus;
+          if (isOfficial && (rawMaxBonus === null || rawMaxBonus === void 0 || !Number.isInteger(Number(rawMaxBonus)) || Number(rawMaxBonus) < 0)) {
+            return {
+              ok: false,
+              httpStatus: 500,
+              code: "INVALID_CIRCUIT_SCORING",
+              error: `Erro cont\xE1bil: a miss\xE3o oficial "${missionRow.title}" n\xE3o possui max_speed_bonus din\xE2mico v\xE1lido no banco.`
+            };
+          }
+          const isTimerEnabled = isEffectiveMissionTimerEnabled(
+            missionRow.timer_enabled,
+            await isEventTimersEnabledPg(client)
+          );
+          const missionMaxBonus = !isTimerEnabled ? 0 : isOfficial ? toSafeNumber(rawMaxBonus, 0) : Number.isInteger(Number(rawMaxBonus)) && Number(rawMaxBonus) >= 0 ? toSafeNumber(rawMaxBonus, 0) : 0;
+          const durationSeconds = !isTimerEnabled ? 0 : pm?.duration_seconds !== null && pm?.duration_seconds !== void 0 ? toSafeNumber(pm.duration_seconds, 0) : await getMissionConfiguredDurationSecondsPg(client, missionId);
+          if (!isTimerEnabled || !pm || pm.started_at_ms === null || pm.started_at_ms === void 0) {
+            return {
+              ok: true,
+              httpStatus: 200,
+              data: {
+                missionId,
+                status: pm ? String(pm.status) : "Dispon\xEDvel",
+                startedAtMs: null,
+                submittedAtMs: pm?.submitted_at_ms !== null && pm?.submitted_at_ms !== void 0 ? toSafeNumber(pm.submitted_at_ms, 0) : null,
+                durationSeconds,
+                targetEndAtMs: null,
+                serverTimeMs: nowMs,
+                elapsedSeconds: 0,
+                remainingSeconds: durationSeconds,
+                potentialSpeedBonus: missionMaxBonus,
+                speedBonusAwarded: 0,
+                isExpired: false
+              }
+            };
+          }
+          const startedAtMs = toSafeNumber(pm.started_at_ms, 0);
+          const submittedAtMs = pm.submitted_at_ms !== null && pm.submitted_at_ms !== void 0 ? toSafeNumber(pm.submitted_at_ms, 0) : null;
+          const targetEndAtMs = pm.target_end_at_ms !== null && pm.target_end_at_ms !== void 0 ? toSafeNumber(pm.target_end_at_ms, 0) : startedAtMs + durationSeconds * 1e3;
+          const pmStatus = String(pm.status);
+          const isCompleted = pmStatus === "Conclu\xEDda";
+          const isAwaitingValidation = pmStatus === "Aguardando valida\xE7\xE3o";
+          let elapsedSeconds = 0;
+          let remainingSeconds = durationSeconds;
+          if (isCompleted && (submittedAtMs || pm.completed_at_ms)) {
+            const refEndMs = submittedAtMs ?? toSafeNumber(pm.completed_at_ms, nowMs);
+            elapsedSeconds = Math.max(0, Math.round((refEndMs - startedAtMs) / 1e3));
+            remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+          } else if (isAwaitingValidation && submittedAtMs) {
+            elapsedSeconds = Math.max(0, Math.round((submittedAtMs - startedAtMs) / 1e3));
+            remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+          } else {
+            elapsedSeconds = Math.max(0, Math.round((nowMs - startedAtMs) / 1e3));
+            remainingSeconds = Math.max(0, Math.ceil((targetEndAtMs - nowMs) / 1e3));
+          }
+          const isExpired = remainingSeconds <= 0;
+          const potentialSpeedBonus = isCompleted || isExpired || durationSeconds <= 0 ? 0 : Math.max(
+            0,
+            Math.min(
+              missionMaxBonus,
+              Math.round(missionMaxBonus * (remainingSeconds / durationSeconds))
+            )
+          );
+          return {
+            ok: true,
+            httpStatus: 200,
+            data: {
+              missionId,
+              status: pmStatus,
+              startedAtMs,
+              submittedAtMs,
+              durationSeconds,
+              targetEndAtMs,
+              serverTimeMs: nowMs,
+              elapsedSeconds,
+              remainingSeconds,
+              potentialSpeedBonus,
+              speedBonusAwarded: toSafeNumber(pm.speed_bonus_awarded, 0),
+              isExpired
+            }
+          };
+        },
+        { readOnly: true }
+      );
+    },
+    async updateParticipantMissionStatus(participantId, missionId, status, nowMs = Date.now()) {
+      return runTx(async (client) => {
+        const partRes = await client.query(
+          "SELECT id, status FROM participants WHERE id = $1 LIMIT 1",
+          [participantId]
+        );
+        const partRow = partRes.rows[0];
+        if (!partRow) {
+          return {
+            ok: false,
+            httpStatus: 401,
+            code: "AUTH_REQUIRED",
+            error: "Sess\xE3o de participante inv\xE1lida."
+          };
+        }
+        if (String(partRow.status) === "Desclassificado") {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "PARTICIPANT_DISQUALIFIED",
+            error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+          };
+        }
+        if (status !== "Em andamento") {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "DIRECT_UNLOCK_FORBIDDEN",
+            error: "Opera\xE7\xE3o bloqueada: n\xE3o \xE9 permitido desbloquear ou concluir miss\xF5es diretamente. Siga a sequ\xEAncia obrigat\xF3ria."
+          };
+        }
+        const startRes = await startMissionInTxPg(client, participantId, missionId, nowMs);
+        if (!startRes.ok) {
+          return {
+            ok: false,
+            httpStatus: startRes.httpStatus,
+            code: startRes.errorCode,
+            error: startRes.error
+          };
+        }
+        const missions = await buildParticipantMissionsPg(client, participantId, nowMs);
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: missions.find((m) => m.id === missionId) || null
+        };
+      });
+    },
+    // ========================================================================
+    // ETAPA 3.4C — Reserva, Crédito e Conclusão Atômica (PostgreSQL)
+    // ========================================================================
+    async calculateParticipantReservedPoints(participantId) {
+      return runTx((client) => calculateReservedPointsPg(client, participantId), {
+        readOnly: true
+      });
+    },
+    async creditPoints(input) {
+      return runTx((client) => creditPointsInTxPg(client, input));
+    },
+    async completeSequentialMission(params) {
+      const nowMs = params.nowMs ?? Date.now();
+      const exec = async (client) => {
+        await acquireCircuitSharedLock(client);
+        const partLockRes = await client.query(
+          "SELECT * FROM participants WHERE id = $1 FOR UPDATE",
+          [params.participantId]
+        );
+        const partLockRow = partLockRes.rows[0];
+        if (!partLockRow) {
+          return {
+            ok: false,
+            httpStatus: 404,
+            status: "PARTICIPANT_NOT_FOUND",
+            message: "Participante n\xE3o encontrado."
+          };
+        }
+        if (String(partLockRow.status) === "Desclassificado") {
+          return {
+            ok: false,
+            httpStatus: 403,
+            status: "PARTICIPANT_DISQUALIFIED",
+            code: "PARTICIPANT_DISQUALIFIED",
+            message: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+          };
+        }
+        await ensureFirstMissionUnlockedPg(client, params.participantId, nowMs);
+        const mRes = await client.query(
+          "SELECT * FROM missions WHERE id = $1 LIMIT 1",
+          [params.missionId]
+        );
+        const missionRow = mRes.rows[0];
+        if (!missionRow) {
+          return {
+            ok: false,
+            httpStatus: 404,
+            status: "INVALID_MISSION",
+            message: "Miss\xE3o n\xE3o encontrada no banco de dados."
+          };
+        }
+        const mission = mapPgMissionRow2(missionRow);
+        if (params.enforceNoEvidenceRequired) {
+          const availCheck = checkMissionBeforeAvailableFrom(missionRow.available_from, nowMs);
+          if (availCheck.blocked) {
+            return {
+              ok: false,
+              httpStatus: 403,
+              status: "MISSION_NOT_AVAILABLE_YET",
+              code: "MISSION_NOT_AVAILABLE_YET",
+              availableFrom: availCheck.availableFromIso,
+              message: `A miss\xE3o "${mission.title}" s\xF3 ser\xE1 liberada no hor\xE1rio autorizado do evento.`
+            };
+          }
+          if (mission.requiresEvidence) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              status: "EVIDENCE_REQUIRED",
+              message: `A miss\xE3o "${mission.title}" exige o envio e a aprova\xE7\xE3o administrativa de evid\xEAncia antes da conclus\xE3o.`
+            };
+          }
+        }
+        const seqOrder = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0 ? toSafeNumber(missionRow.sequence_order, 0) : null;
+        if (!mission.active || seqOrder === null) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            status: "INVALID_MISSION",
+            message: `A miss\xE3o "${mission.title}" n\xE3o faz parte da trilha ativa no momento.`
+          };
+        }
+        const baseCompleteEventKey = `COMPLETE:${params.participantId}:${mission.id}`;
+        const completeEventKey = await resolveNextIdempotentEventKeyPg(
+          client,
+          params.participantId,
+          baseCompleteEventKey
+        );
+        const existingCompleteTx = await findActiveTransactionByEventKeysPg(
+          client,
+          params.participantId,
+          [baseCompleteEventKey, `${baseCompleteEventKey}:POST_SIM_REV`]
+        );
+        const pmRes = await client.query(
+          "SELECT * FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 FOR UPDATE",
+          [params.participantId, mission.id]
+        );
+        const pmRow = pmRes.rows[0];
+        if (existingCompleteTx || pmRow && String(pmRow.status) === "Conclu\xEDda") {
+          return {
+            ok: false,
+            httpStatus: 409,
+            status: "ALREADY_USED",
+            alreadyUsed: true,
+            alreadyCompleted: true,
+            message: `A miss\xE3o "${mission.title}" j\xE1 foi conclu\xEDda anteriormente e seus pontos j\xE1 foram creditados.`
+          };
+        }
+        const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+        if (seqOrder > 1) {
+          const prevRes = await client.query(
+            "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = $1 AND sequence_order = $2 AND active = TRUE LIMIT 1",
+            [missionTrackKey, seqOrder - 1]
+          );
+          const prevMissionRow = prevRes.rows[0];
+          if (prevMissionRow) {
+            const prevCompleteTx = await findActiveTransactionByEventKeysPg(
+              client,
+              params.participantId,
+              [
+                `COMPLETE:${params.participantId}:${prevMissionRow.id}`,
+                `COMPLETE:${params.participantId}:${prevMissionRow.id}:POST_SIM_REV`
+              ]
+            );
+            const prevPmRes = await client.query(
+              "SELECT status FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 LIMIT 1",
+              [params.participantId, prevMissionRow.id]
+            );
+            const prevPm = prevPmRes.rows[0];
+            const isPrevCompleted = Boolean(prevCompleteTx) || prevPm && String(prevPm.status) === "Conclu\xEDda";
+            if (!isPrevCompleted) {
+              return {
+                ok: false,
+                httpStatus: 403,
+                status: "MISSION_LOCKED",
+                message: `Bloqueio sequencial: conclua primeiro a Miss\xE3o 0${seqOrder - 1} ("${prevMissionRow.title}") antes de realizar a Miss\xE3o 0${seqOrder}.`
+              };
+            }
+          }
+        }
+        const rawUnlock = missionRow.unlock_points;
+        const rawCompletion = missionRow.completion_points;
+        const rawBonus = missionRow.max_speed_bonus;
+        if (rawUnlock === null || rawUnlock === void 0 || rawCompletion === null || rawCompletion === void 0 || rawBonus === null || rawBonus === void 0 || !Number.isInteger(Number(rawUnlock)) || Number(rawUnlock) < 0 || !Number.isInteger(Number(rawCompletion)) || Number(rawCompletion) <= 0 || !Number.isInteger(Number(rawBonus)) || Number(rawBonus) < 0) {
+          return {
+            ok: false,
+            httpStatus: 500,
+            status: "INVALID_CIRCUIT_SCORING",
+            message: `Erro cont\xE1bil: a miss\xE3o oficial "${mission.title}" (ID: ${mission.id}) n\xE3o possui valores din\xE2micos v\xE1lidos de pontua\xE7\xE3o no banco.`
+          };
+        }
+        const nextRes = await client.query(
+          "SELECT * FROM missions WHERE COALESCE(track_id, 'default') = $1 AND sequence_order = $2 AND active = TRUE LIMIT 1",
+          [missionTrackKey, seqOrder + 1]
+        );
+        const nextMissionRow = nextRes.rows[0];
+        if (nextMissionRow) {
+          const rawNextUnlock = nextMissionRow.unlock_points;
+          if (rawNextUnlock === null || rawNextUnlock === void 0 || !Number.isInteger(Number(rawNextUnlock)) || Number(rawNextUnlock) < 0) {
+            return {
+              ok: false,
+              httpStatus: 500,
+              status: "INVALID_CIRCUIT_SCORING",
+              message: `Erro cont\xE1bil: a pr\xF3xima miss\xE3o oficial "${nextMissionRow.title}" n\xE3o possui pontua\xE7\xE3o din\xE2mica de desbloqueio v\xE1lida.`
+            };
+          }
+        }
+        if (params.qrCodeRow) {
+          const scanEx = await client.query(
+            "SELECT id FROM qr_scans WHERE qr_code_id = $1 AND participant_id = $2 LIMIT 1",
+            [params.qrCodeRow.id, params.participantId]
+          );
+          if (scanEx.rows[0]) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              status: "ALREADY_USED",
+              alreadyUsed: true,
+              alreadyCompleted: true,
+              message: `C\xF3digo ${params.qrCodeRow.code} j\xE1 utilizado! Voc\xEA j\xE1 concluiu a miss\xE3o "${mission.title}".`
+            };
+          }
+          await client.query(
+            "UPDATE qr_codes SET scans_count = scans_count + 1 WHERE id = $1",
+            [params.qrCodeRow.id]
+          );
+          await client.query(
+            "INSERT INTO qr_scans (id, qr_code_id, participant_id, scanned_at) VALUES ($1, $2, $3, $4)",
+            [
+              `scan-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+              params.qrCodeRow.id,
+              params.participantId,
+              new Date(nowMs).toISOString()
+            ]
+          );
+        }
+        const missionUnlockPoints = toSafeNumber(rawUnlock, 0);
+        const missionCompletionPoints = toSafeNumber(rawCompletion, 0);
+        const missionMaxSpeedBonus = toSafeNumber(rawBonus, 0);
+        const missionTimerEnabled = isEffectiveMissionTimerEnabled(
+          missionRow.timer_enabled,
+          await isEventTimersEnabledPg(client)
+        );
+        const startedAtMs = missionTimerEnabled && pmRow?.started_at_ms !== null && pmRow?.started_at_ms !== void 0 ? toSafeNumber(pmRow.started_at_ms, 0) : null;
+        const submittedAtMs = pmRow?.submitted_at_ms !== null && pmRow?.submitted_at_ms !== void 0 ? toSafeNumber(pmRow.submitted_at_ms, 0) : null;
+        const durationSeconds = !missionTimerEnabled ? 0 : pmRow?.duration_seconds !== null && pmRow?.duration_seconds !== void 0 ? toSafeNumber(pmRow.duration_seconds, 0) : await getMissionConfiguredDurationSecondsPg(client, mission.id);
+        let elapsedSeconds = 0;
+        let speedBonus = 0;
+        if (missionTimerEnabled && startedAtMs && missionMaxSpeedBonus > 0) {
+          const effectiveEndMs = submittedAtMs ?? nowMs;
+          elapsedSeconds = Math.max(0, Math.round((effectiveEndMs - startedAtMs) / 1e3));
+          const remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+          if (remainingSeconds > 0 && durationSeconds > 0) {
+            speedBonus = Math.round(missionMaxSpeedBonus * (remainingSeconds / durationSeconds));
+            speedBonus = Math.max(0, Math.min(missionMaxSpeedBonus, speedBonus));
+          }
+        }
+        let awardedUnlockPoints = 0;
+        let newlyCreditedUnlockPoints = 0;
+        {
+          const legacyUnlockTx = await findActiveTransactionByEventKeysPg(
+            client,
+            params.participantId,
+            [
+              `UNLOCK:${params.participantId}:${mission.id}`,
+              `UNLOCK:${params.participantId}:${mission.id}:POST_SIM_REV`
+            ]
+          );
+          const revRes = await client.query(
+            "SELECT id FROM points_transactions WHERE event_key = $1 LIMIT 1",
+            [`REVERSAL:${params.participantId}:${mission.id}`]
+          );
+          const reversalTx = revRes.rows[0];
+          const validatedUnlockTx = await findActiveTransactionByEventKeysPg(
+            client,
+            params.participantId,
+            [
+              `UNLOCK_VALIDATED:${params.participantId}:${mission.id}`,
+              `UNLOCK_VALIDATED:${params.participantId}:${mission.id}:POST_SIM_REV`
+            ]
+          );
+          const hasEffectiveUnlock = Boolean(legacyUnlockTx) && !Boolean(reversalTx) || Boolean(validatedUnlockTx);
+          if (!hasEffectiveUnlock) {
+            const baseUnlockKey = Boolean(reversalTx) ? `UNLOCK_VALIDATED:${params.participantId}:${mission.id}` : `UNLOCK:${params.participantId}:${mission.id}`;
+            const unlockEventKey = await resolveNextIdempotentEventKeyPg(
+              client,
+              params.participantId,
+              baseUnlockKey
+            );
+            const unlockCredit = await creditPointsInTxPg(client, {
+              participantId: params.participantId,
+              pointsDelta: missionUnlockPoints,
+              sourceType: "Miss\xE3o",
+              sourceTitle: `Desbloqueio: ${mission.title}`,
+              incrementMissionCount: false,
+              eventKey: unlockEventKey,
+              missionId: mission.id,
+              sourceCompletionId: params.sourceCompletionId,
+              nowMs
+            });
+            newlyCreditedUnlockPoints = unlockCredit?.effectiveDelta ?? 0;
+            awardedUnlockPoints = newlyCreditedUnlockPoints;
+          } else {
+            awardedUnlockPoints = validatedUnlockTx ? validatedUnlockTx.points_delta : legacyUnlockTx?.points_delta ?? missionUnlockPoints;
+          }
+        }
+        const completionSourceTitle = params.qrCodeRow ? `Conclus\xE3o (${params.qrCodeRow.code}): ${mission.title}` : `Conclus\xE3o: ${mission.title}`;
+        const completionCredit = await creditPointsInTxPg(client, {
+          participantId: params.participantId,
+          pointsDelta: missionCompletionPoints,
+          sourceType: params.sourceType,
+          sourceTitle: completionSourceTitle,
+          visitedStartupId: mission.startupId,
+          incrementMissionCount: true,
+          eventKey: completeEventKey,
+          missionId: mission.id,
+          sourceCompletionId: params.sourceCompletionId,
+          nowMs
+        });
+        const awardedCompletionPoints = completionCredit?.effectiveDelta ?? 0;
+        let awardedSpeedBonus = 0;
+        if (speedBonus > 0) {
+          const speedBonusEventKey = await resolveNextIdempotentEventKeyPg(
+            client,
+            params.participantId,
+            `SPEED_BONUS:${params.participantId}:${mission.id}`
+          );
+          const bonusCredit = await creditPointsInTxPg(client, {
+            participantId: params.participantId,
+            pointsDelta: speedBonus,
+            sourceType: "Miss\xE3o",
+            sourceTitle: `B\xF4nus de Velocidade (+${speedBonus} pts): ${mission.title}`,
+            incrementMissionCount: false,
+            eventKey: speedBonusEventKey,
+            missionId: mission.id,
+            sourceCompletionId: params.sourceCompletionId,
+            nowMs
+          });
+          awardedSpeedBonus = bonusCredit?.effectiveDelta ?? 0;
+        }
+        const totalAwardedOnPm = awardedUnlockPoints + awardedCompletionPoints + awardedSpeedBonus;
+        await client.query(
+          `
+              UPDATE participant_missions
+              SET status = 'Conclu\xEDda',
+                  completed_at_ms = $1,
+                  elapsed_seconds = $2,
+                  unlock_points_awarded = $3,
+                  completion_points_awarded = $4,
+                  speed_bonus_awarded = $5,
+                  total_points_awarded = $6
+              WHERE participant_id = $7 AND mission_id = $8
+            `,
+          [
+            nowMs,
+            elapsedSeconds,
+            awardedUnlockPoints,
+            awardedCompletionPoints,
+            awardedSpeedBonus,
+            totalAwardedOnPm,
+            params.participantId,
+            mission.id
+          ]
+        );
+        let nextMissionUnlockedTitle = null;
+        if (nextMissionRow) {
+          const nextMissionId = String(nextMissionRow.id);
+          nextMissionUnlockedTitle = String(nextMissionRow.title);
+          await client.query(
+            `
+                INSERT INTO participant_missions (
+                  id, participant_id, mission_id, sequence_order, status,
+                  unlocked_at_ms, unlock_points_awarded, completion_points_awarded,
+                  speed_bonus_awarded, total_points_awarded
+                ) VALUES ($1, $2, $3, $4, 'Dispon\xEDvel', $5, 0, 0, 0, 0)
+                ON CONFLICT (participant_id, mission_id) DO UPDATE SET
+                  status = CASE WHEN participant_missions.status = 'Conclu\xEDda' THEN 'Conclu\xEDda' ELSE 'Dispon\xEDvel' END,
+                  unlocked_at_ms = COALESCE(participant_missions.unlocked_at_ms, EXCLUDED.unlocked_at_ms)
+              `,
+            [
+              `pm-${params.participantId}-${nextMissionId}`,
+              params.participantId,
+              nextMissionId,
+              seqOrder + 1,
+              nowMs
+            ]
+          );
+        }
+        const finalPartRes = await client.query(
+          "SELECT * FROM participants WHERE id = $1 LIMIT 1",
+          [params.participantId]
+        );
+        const finalPartRow = finalPartRes.rows[0];
+        const dynRank = await computeDynamicRankingPositionPg(
+          client,
+          toSafeNumber(finalPartRow.points, 0),
+          toSafeNumber(finalPartRow.completed_missions_count, 0),
+          String(finalPartRow.registered_at)
+        );
+        const totalMissionPoints = newlyCreditedUnlockPoints + awardedCompletionPoints + awardedSpeedBonus;
+        return {
+          ok: true,
+          httpStatus: 200,
+          status: "VALIDATED",
+          missionId: mission.id,
+          missionTitle: mission.title,
+          completionPointsAwarded: awardedCompletionPoints,
+          speedBonusAwarded: awardedSpeedBonus,
+          unlockPointsAwarded: 0,
+          initialUnlockPointsAwarded: newlyCreditedUnlockPoints,
+          missionPointsAwarded: totalMissionPoints,
+          pointsAwarded: totalMissionPoints,
+          nextMissionUnlocked: nextMissionUnlockedTitle,
+          participant: mapPgParticipantRow3(finalPartRow, dynRank),
+          message: `Miss\xE3o "${mission.title}" conclu\xEDda (+${awardedCompletionPoints} pts)${newlyCreditedUnlockPoints > 0 ? ` +${newlyCreditedUnlockPoints} pts de desbloqueio` : ""}.`
+        };
+      };
+      if (params.existingClient) {
+        return await exec(params.existingClient);
+      }
+      try {
+        return await runTx(exec);
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            status: "ALREADY_USED",
+            alreadyUsed: true,
+            alreadyCompleted: true,
+            message: "Esta opera\xE7\xE3o j\xE1 foi registrada anteriormente (prote\xE7\xE3o contra duplicidade)."
+          };
+        }
+        throw err;
+      }
+    },
+    async completeExtraMission(params) {
+      const nowMs = params.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const exec = async (client) => {
+        await acquireCircuitSharedLock(client);
+        const partRes = await client.query(
+          "SELECT * FROM participants WHERE id = $1 FOR UPDATE",
+          [params.participantId]
+        );
+        const participantRow = partRes.rows[0];
+        if (!participantRow) {
+          return { ok: false, httpStatus: 404, error: "Participante n\xE3o encontrado para conclus\xE3o." };
+        }
+        if (String(participantRow.status) === "Desclassificado") {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "PARTICIPANT_DISQUALIFIED",
+            error: "Participante desclassificado n\xE3o pode acumular pontos competitivos."
+          };
+        }
+        const mRes = await client.query(
+          "SELECT * FROM missions WHERE id = $1 LIMIT 1",
+          [params.missionId]
+        );
+        const missionRow = mRes.rows[0];
+        if (!missionRow) {
+          return { ok: false, httpStatus: 404, error: "Miss\xE3o extra n\xE3o encontrada." };
+        }
+        const baseEventKey = `COMPLETE:${params.participantId}:${params.missionId}`;
+        const existingTx = await findActiveTransactionByEventKeysPg(client, params.participantId, [
+          baseEventKey,
+          `${baseEventKey}:POST_SIM_REV`
+        ]);
+        const prevPoints = toSafeNumber(participantRow.points, 0);
+        const requestedPts = Math.max(0, Math.trunc(toSafeNumber(missionRow.points, 0)));
+        const reservation = await calculateReservedPointsPg(client, params.participantId);
+        const maxAllowedByReserve = Math.max(0, reservation.freeMargin);
+        const pointsDelta = existingTx ? 0 : Math.max(
+          0,
+          Math.min(requestedPts, maxAllowedByReserve, MAX_PARTICIPANT_POINTS_LIMIT - prevPoints)
+        );
+        const newPoints = prevPoints + pointsDelta;
+        const exPmRes = await client.query(
+          "SELECT id FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 LIMIT 1",
+          [params.participantId, params.missionId]
+        );
+        const existingPm = exPmRes.rows[0];
+        if (existingPm) {
+          await client.query(
+            `UPDATE participant_missions
+             SET status = 'Conclu\xEDda', completed_at_ms = $1, completion_points_awarded = $2, total_points_awarded = $3
+             WHERE id = $4`,
+            [nowMs, pointsDelta, pointsDelta, existingPm.id]
+          );
+        } else {
+          await client.query(
+            `INSERT INTO participant_missions (
+               id, participant_id, mission_id, sequence_order, status, unlocked_at_ms, completed_at_ms,
+               completion_points_awarded, total_points_awarded
+             ) VALUES ($1, $2, $3, 0, 'Conclu\xEDda', $4, $5, $6, $7)`,
+            [
+              `pm-${params.participantId}-${params.missionId}`,
+              params.participantId,
+              params.missionId,
+              nowMs,
+              nowMs,
+              pointsDelta,
+              pointsDelta
+            ]
+          );
+        }
+        if (pointsDelta > 0) {
+          const eventKey = await resolveNextIdempotentEventKeyPg(
+            client,
+            params.participantId,
+            baseEventKey
+          );
+          const visitedList = parseJsonField(participantRow.visited_startups_json, []);
+          const nextVisited = [...visitedList];
+          const startupId = String(missionRow.startup_id || "");
+          if (startupId && !nextVisited.includes(startupId)) {
+            nextVisited.push(startupId);
+          }
+          await client.query(
+            `UPDATE participants
+             SET points = $1, completed_missions_count = completed_missions_count + 1, visited_startups_json = $2::jsonb
+             WHERE id = $3`,
+            [newPoints, JSON.stringify(nextVisited), params.participantId]
+          );
+          await client.query(
+            `INSERT INTO points_transactions (
+               id, event_id, participant_id, participant_name, source_type, source_title,
+               points_delta, previous_balance, new_balance, created_at, created_at_ms,
+               event_key, mission_id, source_completion_id
+             ) VALUES ($1, 'default', $2, $3, 'Miss\xE3o', $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+            [
+              `tx-${nowMs}-${Math.floor(Math.random() * 1e4)}`,
+              params.participantId,
+              String(participantRow.name),
+              `Miss\xE3o Extra: ${String(missionRow.title || "Miss\xE3o Extra")}`,
+              pointsDelta,
+              prevPoints,
+              newPoints,
+              nowIso,
+              nowMs,
+              eventKey,
+              params.missionId,
+              params.sourceCompletionId || null
+            ]
+          );
+        }
+        return { ok: true, httpStatus: 200, pointsAwarded: pointsDelta };
+      };
+      if (params.existingClient) {
+        return await exec(params.existingClient);
+      }
+      return runTx(exec);
+    }
+  };
+}
+
+// server/repositories/missionEngine/missionEngineRepository.sqlite.ts
+function createSqliteMissionEngineRepository(targetDb = db) {
+  function listAllMissionsSync() {
+    const rows = targetDb.prepare(
+      "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
+    ).all();
+    return rows.map(mapMissionRow);
+  }
+  function readAdminTimersSync() {
+    const settingsRow = targetDb.prepare("SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 LIMIT 1").get();
+    const defaultTimerMinutes = Number(
+      settingsRow?.default_mission_timer_minutes || MISSION_TIMER_DEFAULT_MINUTES
+    );
+    const missionsRows = targetDb.prepare(
+      "SELECT id, title, sequence_order, timer_minutes FROM missions WHERE active = 1 ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
+    ).all();
+    return {
+      defaultTimerMinutes,
+      minMinutes: MISSION_TIMER_MIN_MINUTES,
+      maxMinutes: MISSION_TIMER_MAX_MINUTES,
+      missions: missionsRows.map((m) => ({
+        id: m.id,
+        title: m.title,
+        sequenceOrder: m.sequence_order,
+        timerMinutes: m.timer_minutes !== null ? Number(m.timer_minutes) : null,
+        effectiveTimerMinutes: m.timer_minutes !== null ? Number(m.timer_minutes) : defaultTimerMinutes,
+        source: m.timer_minutes !== null ? "individual" : "global"
+      }))
+    };
+  }
+  return {
+    driver: "sqlite",
+    async createMission(p) {
+      const isOfficial = p.missionType === "official" || p.missionType !== "extra" && p.sequenceOrder !== null && p.sequenceOrder !== void 0 && p.sequenceOrder !== "";
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        let sequenceOrder = null;
+        if (isOfficial) {
+          if (hasOfficialCircuitStartedInDb(targetDb)) {
+            targetDb.exec("ROLLBACK;");
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: "O circuito oficial j\xE1 foi iniciado por participantes. A cria\xE7\xE3o de novas miss\xF5es oficiais est\xE1 bloqueada.",
+              code: "CIRCUIT_LOCKED"
+            };
+          }
+          const parsedSeq = Number(p.sequenceOrder);
+          if (!Number.isInteger(parsedSeq) || parsedSeq < 1) {
+            targetDb.exec("ROLLBACK;");
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: "A ordem sequencial \xE9 obrigat\xF3ria e deve ser um n\xFAmero inteiro positivo para miss\xF5es do circuito oficial.",
+              code: "INVALID_SEQUENCE_ORDER"
+            };
+          }
+          const trackKeyForInsert = p.trackId ? String(p.trackId).trim() : null;
+          const existingSeq = targetDb.prepare(
+            "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? LIMIT 1"
+          ).get(trackKeyForInsert || "default", parsedSeq);
+          if (existingSeq) {
+            targetDb.exec("ROLLBACK;");
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: `A posi\xE7\xE3o ${parsedSeq} j\xE1 est\xE1 ocupada pela miss\xE3o "${existingSeq.title}". Escolha outra ordem sequencial.`,
+              code: "SEQUENCE_ORDER_DUPLICATE"
+            };
+          }
+          sequenceOrder = parsedSeq;
+        }
+        const parsedTimerMinutes = p.timerMinutes !== null && p.timerMinutes !== void 0 && p.timerMinutes !== "" ? Math.max(
+          MISSION_TIMER_MIN_MINUTES,
+          Math.min(MISSION_TIMER_MAX_MINUTES, Math.trunc(Number(p.timerMinutes)))
+        ) : null;
+        const parsedRelativeWeight = p.relativeWeight !== null && p.relativeWeight !== void 0 && p.relativeWeight !== "" ? Math.max(1, Math.trunc(Number(p.relativeWeight))) : 10;
+        const parsedMaxVideoSeconds = p.maxVideoSeconds !== null && p.maxVideoSeconds !== void 0 && p.maxVideoSeconds !== "" ? Math.max(1, Math.min(300, Math.trunc(Number(p.maxVideoSeconds)))) : null;
+        const trackIdValue = p.trackId ? String(p.trackId).trim() : null;
+        const allowSharedEvidence = Boolean(p.allowSharedEvidence) ? 1 : 0;
+        const externalLink = p.externalLink ? String(p.externalLink).trim() : null;
+        const points = isOfficial ? 0 : Number(p.points || 200);
+        const unlockPoints = 0;
+        const completionPoints = isOfficial ? 0 : points;
+        const maxSpeedBonus = 0;
+        const requiresEvidence = Boolean(p.requiresEvidence) ? 1 : 0;
+        const rawEvidenceType = String(p.evidenceType || "").toLowerCase();
+        const evidenceType = requiresEvidence ? VALID_MISSION_EVIDENCE_TYPES.includes(rawEvidenceType) ? rawEvidenceType : "photo" : null;
+        const newId = `ms-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const timerEnabledVal = p.timerEnabled === false ? 0 : 1;
+        const availableFromVal = p.availableFrom && String(p.availableFrom).trim() ? String(p.availableFrom).trim() : null;
+        targetDb.prepare(`
+            INSERT INTO missions (
+              id, title, description, startup_id, startup_name, category,
+              points, estimated_time, status, period, completion_criteria,
+              active, qr_code_required, quiz_questions_json,
+              sequence_order, track_id, relative_weight, timer_minutes,
+              unlock_points, completion_points, max_speed_bonus,
+              requires_evidence, evidence_type, max_video_seconds,
+              allow_shared_evidence, external_link, available_from, timer_enabled
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+          newId,
+          p.title,
+          p.description,
+          p.startupId,
+          p.startupName,
+          p.category,
+          points,
+          p.estimatedTime || "4 min",
+          p.status || "Dispon\xEDvel",
+          p.period || "24 a 26/11/2026",
+          p.completionCriteria || "",
+          p.active === false ? 0 : 1,
+          p.qrCodeRequired || null,
+          p.quizQuestions ? JSON.stringify(p.quizQuestions) : null,
+          sequenceOrder,
+          trackIdValue,
+          parsedRelativeWeight,
+          parsedTimerMinutes,
+          unlockPoints,
+          completionPoints,
+          maxSpeedBonus,
+          requiresEvidence,
+          evidenceType,
+          parsedMaxVideoSeconds,
+          allowSharedEvidence,
+          externalLink,
+          availableFromVal,
+          timerEnabledVal
+        );
+        if (isOfficial && p.active !== false) {
+          compactCircuitSequencesInDb(targetDb);
+          recalculateCircuitMissionPointsInDb(targetDb);
+        }
+        targetDb.exec("COMMIT;");
+        const created = targetDb.prepare("SELECT * FROM missions WHERE id = ?").get(newId);
+        return { ok: true, httpStatus: 201, data: mapMissionRow(created) };
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+    },
+    async updateMission(id, u, nowMs = Date.now()) {
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        const row = targetDb.prepare("SELECT * FROM missions WHERE id = ?").get(id);
+        if (!row) {
+          targetDb.exec("ROLLBACK;");
+          return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada" };
+        }
+        const current = mapMissionRow(row);
+        const currentIsOfficial = current.sequenceOrder !== null && current.sequenceOrder !== void 0;
+        const isStarted = hasOfficialCircuitStartedInDb(targetDb);
+        if (isStarted) {
+          if (currentIsOfficial) {
+            if (u.missionType === "extra" || u.sequenceOrder === null && u.missionType !== "official") {
+              targetDb.exec("ROLLBACK;");
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido rebaixar uma miss\xE3o oficial para extra.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            if (u.sequenceOrder !== void 0 && u.sequenceOrder !== null && Number(u.sequenceOrder) !== current.sequenceOrder) {
+              targetDb.exec("ROLLBACK;");
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. A ordem sequencial das miss\xF5es oficiais est\xE1 bloqueada.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            if (u.active !== void 0 && Boolean(u.active) !== Boolean(current.active)) {
+              targetDb.exec("ROLLBACK;");
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido desativar ou alterar o status ativo de miss\xF5es oficiais.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            let nextOfficialTimerMinutes = current.timerMinutes ?? null;
+            if (u.timerMinutes !== void 0) {
+              const requestedTimerMinutes = u.timerMinutes === null || u.timerMinutes === "" ? null : Math.trunc(Number(u.timerMinutes));
+              if (requestedTimerMinutes !== null && (isNaN(requestedTimerMinutes) || requestedTimerMinutes < MISSION_TIMER_MIN_MINUTES || requestedTimerMinutes > MISSION_TIMER_MAX_MINUTES)) {
+                targetDb.exec("ROLLBACK;");
+                return {
+                  ok: false,
+                  httpStatus: 400,
+                  error: `O tempo do cron\xF4metro deve ser um n\xFAmero inteiro entre ${MISSION_TIMER_MIN_MINUTES} e ${MISSION_TIMER_MAX_MINUTES} minutos (ou vazio para herdar o padr\xE3o global).`
+                };
+              }
+              if (requestedTimerMinutes !== (current.timerMinutes ?? null)) {
+                if (hasActiveInProgressTimerForMissionInDb(targetDb, id, nowMs)) {
+                  targetDb.exec("ROLLBACK;");
+                  return {
+                    ok: false,
+                    httpStatus: 409,
+                    error: "H\xE1 participante(s) com o cron\xF4metro desta miss\xE3o em andamento neste momento. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo.",
+                    code: "MISSION_TIMER_IN_PROGRESS"
+                  };
+                }
+                nextOfficialTimerMinutes = requestedTimerMinutes;
+              }
+            }
+            if (u.completionCriteria !== void 0 && String(u.completionCriteria).trim() !== String(current.completionCriteria).trim()) {
+              targetDb.exec("ROLLBACK;");
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. Os crit\xE9rios de conclus\xE3o das miss\xF5es oficiais est\xE3o bloqueados.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            if (u.requiresEvidence !== void 0 && Boolean(u.requiresEvidence) !== Boolean(current.requiresEvidence) || u.evidenceType !== void 0 && (u.evidenceType || void 0) !== (current.evidenceType || void 0)) {
+              targetDb.exec("ROLLBACK;");
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. A configura\xE7\xE3o de evid\xEAncia das miss\xF5es oficiais est\xE1 bloqueada.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            if (u.points !== void 0 && Number(u.points) !== current.points) {
+              targetDb.exec("ROLLBACK;");
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. A pontua\xE7\xE3o das miss\xF5es oficiais \xE9 gerenciada dinamicamente pelo sistema.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            targetDb.prepare(`
+                UPDATE missions
+                SET title = ?, description = ?, timer_minutes = ?
+                WHERE id = ?
+              `).run(
+              u.title ?? current.title,
+              u.description ?? current.description,
+              nextOfficialTimerMinutes,
+              id
+            );
+            targetDb.exec("COMMIT;");
+            return { ok: true, httpStatus: 200, data: listAllMissionsSync() };
+          } else {
+            const wantsOfficial = u.missionType === "official" || u.sequenceOrder !== void 0 && u.sequenceOrder !== null && u.sequenceOrder !== "";
+            if (wantsOfficial) {
+              targetDb.exec("ROLLBACK;");
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido promover miss\xF5es extras para o circuito oficial.",
+                code: "CIRCUIT_LOCKED"
+              };
+            }
+            const parsedTimerMinutes2 = u.timerMinutes !== void 0 ? u.timerMinutes !== null && u.timerMinutes !== "" ? Math.max(
+              MISSION_TIMER_MIN_MINUTES,
+              Math.min(MISSION_TIMER_MAX_MINUTES, Math.trunc(Number(u.timerMinutes)))
+            ) : null : current.timerMinutes ?? null;
+            const nextExtraRequiresEvidence = u.requiresEvidence !== void 0 ? Boolean(u.requiresEvidence) ? 1 : 0 : current.requiresEvidence ? 1 : 0;
+            const rawExtraEvType = String(u.evidenceType ?? current.evidenceType ?? "").toLowerCase();
+            const nextExtraEvidenceType = nextExtraRequiresEvidence ? rawExtraEvType === "photo" || rawExtraEvType === "file" || rawExtraEvType === "both" ? rawExtraEvType : "photo" : null;
+            targetDb.prepare(`
+                UPDATE missions
+                SET title = ?, description = ?, startup_id = ?, startup_name = ?,
+                    category = ?, points = ?, estimated_time = ?, status = ?,
+                    period = ?, completion_criteria = ?, active = ?,
+                    sequence_order = NULL, timer_minutes = ?,
+                    requires_evidence = ?, evidence_type = ?
+                WHERE id = ?
+              `).run(
+              u.title ?? current.title,
+              u.description ?? current.description,
+              u.startupId ?? current.startupId,
+              u.startupName ?? current.startupName,
+              u.category ?? current.category,
+              Number(u.points ?? current.points),
+              u.estimatedTime ?? current.estimatedTime,
+              u.status ?? current.status,
+              u.period ?? current.period,
+              u.completionCriteria ?? current.completionCriteria,
+              u.active ?? current.active ? 1 : 0,
+              parsedTimerMinutes2,
+              nextExtraRequiresEvidence,
+              nextExtraEvidenceType,
+              id
+            );
+            targetDb.exec("COMMIT;");
+            return { ok: true, httpStatus: 200, data: listAllMissionsSync() };
+          }
+        }
+        let newSequenceOrder = current.sequenceOrder ?? null;
+        if (u.missionType === "extra") {
+          newSequenceOrder = null;
+        } else if (u.missionType === "official" || u.sequenceOrder !== void 0 && u.sequenceOrder !== null && u.sequenceOrder !== "") {
+          const parsedSeq = Number(u.sequenceOrder);
+          if (!Number.isInteger(parsedSeq) || parsedSeq < 1) {
+            targetDb.exec("ROLLBACK;");
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: "A ordem sequencial deve ser um n\xFAmero inteiro positivo para miss\xF5es do circuito oficial.",
+              code: "INVALID_SEQUENCE_ORDER"
+            };
+          }
+          const nextTrackKey = u.trackId !== void 0 ? String(u.trackId || "default") : String(current.trackId || "default");
+          const duplicate = targetDb.prepare(
+            "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND id != ? LIMIT 1"
+          ).get(nextTrackKey, parsedSeq, id);
+          if (duplicate) {
+            targetDb.exec("ROLLBACK;");
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: `A posi\xE7\xE3o ${parsedSeq} j\xE1 est\xE1 ocupada pela miss\xE3o "${duplicate.title}". Escolha outra ordem sequencial.`,
+              code: "SEQUENCE_ORDER_DUPLICATE"
+            };
+          }
+          newSequenceOrder = parsedSeq;
+        }
+        const parsedTimerMinutes = u.timerMinutes !== void 0 ? u.timerMinutes !== null && u.timerMinutes !== "" ? Math.max(
+          MISSION_TIMER_MIN_MINUTES,
+          Math.min(MISSION_TIMER_MAX_MINUTES, Math.trunc(Number(u.timerMinutes)))
+        ) : null : current.timerMinutes ?? null;
+        const parsedRelativeWeight = u.relativeWeight !== void 0 && u.relativeWeight !== null && u.relativeWeight !== "" ? Math.max(1, Math.trunc(Number(u.relativeWeight))) : current.relativeWeight ?? 10;
+        const parsedMaxVideoSeconds = u.maxVideoSeconds !== void 0 ? u.maxVideoSeconds !== null && u.maxVideoSeconds !== "" ? Math.max(1, Math.min(300, Math.trunc(Number(u.maxVideoSeconds)))) : null : current.maxVideoSeconds ?? null;
+        const nextTrackId = u.trackId !== void 0 ? u.trackId ? String(u.trackId).trim() : null : current.trackId ?? null;
+        const willBeActive = u.active ?? current.active ? 1 : 0;
+        if (willBeActive === 0 && newSequenceOrder !== null) {
+          newSequenceOrder = null;
+        }
+        const nextRequiresEvidence = u.requiresEvidence !== void 0 ? Boolean(u.requiresEvidence) ? 1 : 0 : current.requiresEvidence ? 1 : 0;
+        const rawNextEvType = String(u.evidenceType ?? current.evidenceType ?? "").toLowerCase();
+        const nextEvidenceType = nextRequiresEvidence ? VALID_MISSION_EVIDENCE_TYPES.includes(rawNextEvType) ? rawNextEvType : "photo" : null;
+        const nextAvailableFrom = u.availableFrom !== void 0 ? u.availableFrom && String(u.availableFrom).trim() ? String(u.availableFrom).trim() : null : current.availableFrom ?? null;
+        const nextTimerEnabled = u.timerEnabled !== void 0 ? u.timerEnabled === false ? 0 : 1 : current.timerEnabled === false ? 0 : 1;
+        targetDb.prepare(`
+            UPDATE missions
+            SET title = ?, description = ?, startup_id = ?, startup_name = ?,
+                category = ?, points = ?, estimated_time = ?, status = ?,
+                period = ?, completion_criteria = ?, active = ?,
+                sequence_order = ?, track_id = ?, relative_weight = ?, timer_minutes = ?,
+                requires_evidence = ?, evidence_type = ?, max_video_seconds = ?, available_from = ?,
+                timer_enabled = ?
+            WHERE id = ?
+          `).run(
+          u.title ?? current.title,
+          u.description ?? current.description,
+          u.startupId ?? current.startupId,
+          u.startupName ?? current.startupName,
+          u.category ?? current.category,
+          Number(u.points ?? current.points),
+          u.estimatedTime ?? current.estimatedTime,
+          u.status ?? current.status,
+          u.period ?? current.period,
+          u.completionCriteria ?? current.completionCriteria,
+          willBeActive,
+          newSequenceOrder,
+          nextTrackId,
+          parsedRelativeWeight,
+          parsedTimerMinutes,
+          nextRequiresEvidence,
+          nextEvidenceType,
+          parsedMaxVideoSeconds,
+          nextAvailableFrom,
+          nextTimerEnabled,
+          id
+        );
+        const hasOfficial = targetDb.prepare(
+          "SELECT COUNT(*) as count FROM missions WHERE active = 1 AND sequence_order IS NOT NULL"
+        ).get();
+        if (hasOfficial.count > 0) {
+          compactCircuitSequencesInDb(targetDb);
+          recalculateCircuitMissionPointsInDb(targetDb);
+        }
+        targetDb.exec("COMMIT;");
+        return { ok: true, httpStatus: 200, data: listAllMissionsSync() };
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+    },
+    async deleteMission(id) {
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        const row = targetDb.prepare("SELECT id, active, sequence_order FROM missions WHERE id = ?").get(id);
+        if (!row) {
+          targetDb.exec("ROLLBACK;");
+          return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada" };
+        }
+        const isOfficial = row.sequence_order !== null && row.sequence_order !== void 0;
+        const isStarted = hasOfficialCircuitStartedInDb(targetDb);
+        if (isStarted && isOfficial) {
+          targetDb.exec("ROLLBACK;");
+          return {
+            ok: false,
+            httpStatus: 409,
+            error: "O circuito oficial j\xE1 foi iniciado por participantes. A exclus\xE3o de miss\xF5es oficiais est\xE1 bloqueada.",
+            code: "CIRCUIT_LOCKED"
+          };
+        }
+        targetDb.prepare("DELETE FROM missions WHERE id = ?").run(id);
+        if (isOfficial) {
+          compactCircuitSequencesInDb(targetDb);
+          const hasOfficial = targetDb.prepare(
+            "SELECT COUNT(*) as count FROM missions WHERE active = 1 AND sequence_order IS NOT NULL"
+          ).get();
+          if (hasOfficial.count > 0) {
+            recalculateCircuitMissionPointsInDb(targetDb);
+          }
+        }
+        targetDb.exec("COMMIT;");
+        return { ok: true, httpStatus: 200, data: listAllMissionsSync() };
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+    },
+    async getAdminTimers() {
+      return readAdminTimersSync();
+    },
+    async updateAdminTimers(body, nowMs = Date.now()) {
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        if (body.defaultTimerMinutes !== void 0) {
+          const defMin = Math.trunc(Number(body.defaultTimerMinutes));
+          if (isNaN(defMin) || defMin < MISSION_TIMER_MIN_MINUTES || defMin > MISSION_TIMER_MAX_MINUTES) {
+            targetDb.exec("ROLLBACK;");
+            return {
+              ok: false,
+              httpStatus: 400,
+              error: `O tempo padr\xE3o deve ser um n\xFAmero inteiro entre ${MISSION_TIMER_MIN_MINUTES} e ${MISSION_TIMER_MAX_MINUTES} minutos.`
+            };
+          }
+          const settingsRowCurrent = targetDb.prepare(
+            "SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 LIMIT 1"
+          ).get();
+          const currentDef = Number(
+            settingsRowCurrent?.default_mission_timer_minutes || MISSION_TIMER_DEFAULT_MINUTES
+          );
+          if (defMin !== currentDef && hasActiveInProgressTimerForDefaultMissionsInDb(targetDb, nowMs)) {
+            targetDb.exec("ROLLBACK;");
+            return {
+              ok: false,
+              httpStatus: 409,
+              error: "H\xE1 participante(s) com cron\xF4metro em andamento em miss\xE3o oficial que utiliza o tempo padr\xE3o global. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo padr\xE3o.",
+              code: "MISSION_TIMER_IN_PROGRESS"
+            };
+          }
+          targetDb.prepare("UPDATE event_settings SET default_mission_timer_minutes = ? WHERE id = 1").run(defMin);
+        }
+        if (body.missionTimers && typeof body.missionTimers === "object") {
+          const updateMissionTimer = targetDb.prepare(
+            "UPDATE missions SET timer_minutes = ? WHERE id = ?"
+          );
+          for (const [mId, val] of Object.entries(body.missionTimers)) {
+            const mMission = targetDb.prepare("SELECT id, title, sequence_order, timer_minutes FROM missions WHERE id = ?").get(mId);
+            if (!mMission) continue;
+            const isOfficial = mMission.sequence_order !== null && mMission.sequence_order !== void 0;
+            const currentVal = mMission.timer_minutes;
+            const targetVal = val === null || val === void 0 || String(val) === "" ? null : Math.trunc(Number(val));
+            if (isOfficial && targetVal !== currentVal && hasActiveInProgressTimerForMissionInDb(targetDb, mId, nowMs)) {
+              targetDb.exec("ROLLBACK;");
+              return {
+                ok: false,
+                httpStatus: 409,
+                error: `H\xE1 participante(s) com o cron\xF4metro da miss\xE3o "${mMission.title}" em andamento neste momento. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar este tempo.`,
+                code: "MISSION_TIMER_IN_PROGRESS"
+              };
+            }
+            if (targetVal === null) {
+              updateMissionTimer.run(null, mId);
+            } else {
+              if (isNaN(targetVal) || targetVal < MISSION_TIMER_MIN_MINUTES || targetVal > MISSION_TIMER_MAX_MINUTES) {
+                targetDb.exec("ROLLBACK;");
+                return {
+                  ok: false,
+                  httpStatus: 400,
+                  error: `O tempo individual da miss\xE3o ${mId} deve estar entre ${MISSION_TIMER_MIN_MINUTES} e ${MISSION_TIMER_MAX_MINUTES} minutos (ou nulo para herdar o padr\xE3o global).`
+                };
+              }
+              updateMissionTimer.run(targetVal, mId);
+            }
+          }
+        }
+        targetDb.exec("COMMIT;");
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+      const payload = readAdminTimersSync();
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          success: true,
+          message: "Configura\xE7\xF5es de cron\xF4metro atualizadas com sucesso!",
+          ...payload
+        }
+      };
+    },
+    // ========================================================================
+    // ETAPA 3.4B — Progresso e Cronômetros (SQLite)
+    // ========================================================================
+    async ensureParticipantFirstMissionUnlocked(participantId) {
+      ensureFirstMissionUnlockedSync(targetDb, participantId);
+    },
+    async getMissionConfiguredDurationSeconds(missionId) {
+      return getMissionConfiguredDurationSecondsSync(targetDb, missionId);
+    },
+    async getParticipantMissions(participantId, nowMs = Date.now()) {
+      return getParticipantMissionsSync(targetDb, participantId, nowMs);
+    },
+    async startMissionForParticipant(participantId, missionId, nowMs = Date.now()) {
+      return startMissionSync(targetDb, participantId, missionId, nowMs);
+    },
+    async getMissionTimer(participantId, missionId, nowMs = Date.now()) {
+      return getMissionTimerSync(targetDb, participantId, missionId, nowMs);
+    },
+    async updateParticipantMissionStatus(participantId, missionId, status, nowMs = Date.now()) {
+      const partRow = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(participantId);
+      if (!partRow) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o de participante inv\xE1lida."
+        };
+      }
+      if (String(partRow.status) === "Desclassificado") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PARTICIPANT_DISQUALIFIED",
+          error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+        };
+      }
+      ensureFirstMissionUnlockedSync(targetDb, participantId);
+      if (status !== "Em andamento") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "DIRECT_UNLOCK_FORBIDDEN",
+          error: "Opera\xE7\xE3o bloqueada: n\xE3o \xE9 permitido desbloquear ou concluir miss\xF5es diretamente. Siga a sequ\xEAncia obrigat\xF3ria."
+        };
+      }
+      const startRes = startMissionSync(targetDb, participantId, missionId, nowMs);
+      if (!startRes.ok) {
+        return {
+          ok: false,
+          httpStatus: startRes.httpStatus,
+          code: startRes.errorCode,
+          error: startRes.error
+        };
+      }
+      const missions = getParticipantMissionsSync(targetDb, participantId, nowMs);
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: missions.find((m) => m.id === missionId) || null
+      };
+    },
+    // ========================================================================
+    // ETAPA 3.4C — Reserva, Crédito e Conclusão (SQLite)
+    // ========================================================================
+    async calculateParticipantReservedPoints(participantId) {
+      return calculateReservedPointsSync(targetDb, participantId);
+    },
+    async creditPoints(input) {
+      return creditPointsSync(targetDb, input);
+    },
+    async completeSequentialMission(input) {
+      return completeSequentialMissionSync(targetDb, input);
+    },
+    async completeExtraMission(input) {
+      return completeExtraMissionSync(targetDb, input);
+    }
+  };
+}
+function recalculateRankingsSync(targetDb) {
+  const rows = targetDb.prepare(
+    "SELECT id FROM participants WHERE UPPER(role) = 'PARTICIPANT' ORDER BY points DESC, completed_missions_count DESC, registered_at ASC"
+  ).all();
+  const updateRank = targetDb.prepare("UPDATE participants SET ranking_position = ? WHERE id = ?");
+  rows.forEach((r, idx) => {
+    updateRank.run(idx + 1, r.id);
+  });
+}
+function getMissionConfiguredDurationSecondsSync(targetDb, missionId) {
+  const missionRow = targetDb.prepare("SELECT timer_minutes, timer_enabled FROM missions WHERE id = ? LIMIT 1").get(missionId);
+  if (missionRow && missionRow.timer_enabled !== void 0 && missionRow.timer_enabled !== null && Number(missionRow.timer_enabled) === 0) {
+    return 0;
+  }
+  if (missionRow && missionRow.timer_minutes !== null && missionRow.timer_minutes !== void 0) {
+    const min = Math.max(
+      MISSION_TIMER_MIN_MINUTES,
+      Math.min(MISSION_TIMER_MAX_MINUTES, Math.trunc(Number(missionRow.timer_minutes)))
+    );
+    return min * 60;
+  }
+  const settingsRow = targetDb.prepare("SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 LIMIT 1").get();
+  const globalMin = settingsRow?.default_mission_timer_minutes ? Math.max(
+    MISSION_TIMER_MIN_MINUTES,
+    Math.min(
+      MISSION_TIMER_MAX_MINUTES,
+      Math.trunc(Number(settingsRow.default_mission_timer_minutes))
+    )
+  ) : MISSION_TIMER_DEFAULT_MINUTES;
+  return globalMin * 60;
+}
+function ensureFirstMissionUnlockedSync(targetDb, participantId) {
+  const savepointName = `sp_unlock_${Date.now()}_${Math.random().toString(36).replace(/[^a-zA-Z0-9_]/g, "")}`;
+  targetDb.exec(`SAVEPOINT ${savepointName};`);
+  try {
+    const partRow = targetDb.prepare("SELECT id FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(participantId);
+    if (!partRow) {
+      targetDb.exec(`RELEASE ${savepointName};`);
+      return;
+    }
+    const seqMissions = targetDb.prepare(
+      "SELECT id, sequence_order FROM missions WHERE sequence_order IS NOT NULL AND active = 1 ORDER BY COALESCE(track_id, 'default') ASC, sequence_order ASC"
+    ).all();
+    if (seqMissions.length === 0) {
+      targetDb.exec(`RELEASE ${savepointName};`);
+      return;
+    }
+    const nowMs = Date.now();
+    for (const mRow of seqMissions) {
+      const mId = String(mRow.id);
+      const seqOrder = Number(mRow.sequence_order);
+      if (seqOrder === 1) {
+        targetDb.prepare(`
+            INSERT INTO participant_missions (
+              id, participant_id, mission_id, sequence_order, status,
+              unlocked_at_ms, unlock_points_awarded, completion_points_awarded,
+              speed_bonus_awarded, total_points_awarded
+            ) VALUES (?, ?, ?, 1, 'Dispon\xEDvel', ?, 0, 0, 0, 0)
+            ON CONFLICT(participant_id, mission_id) DO UPDATE SET
+              status = CASE
+                WHEN participant_missions.status IN ('Conclu\xEDda', 'Em andamento', 'Aguardando valida\xE7\xE3o')
+                  THEN participant_missions.status
+                ELSE 'Dispon\xEDvel'
+              END,
+              unlocked_at_ms = COALESCE(participant_missions.unlocked_at_ms, excluded.unlocked_at_ms)
+          `).run(`pm-${participantId}-${mId}`, participantId, mId, nowMs);
+      } else {
+        targetDb.prepare(`
+            INSERT INTO participant_missions (
+              id, participant_id, mission_id, sequence_order, status,
+              unlocked_at_ms, unlock_points_awarded, completion_points_awarded,
+              speed_bonus_awarded, total_points_awarded
+            ) VALUES (?, ?, ?, ?, 'Bloqueada', NULL, 0, 0, 0, 0)
+            ON CONFLICT(participant_id, mission_id) DO NOTHING
+          `).run(`pm-${participantId}-${mId}`, participantId, mId, seqOrder);
+      }
+    }
+    targetDb.exec(`RELEASE ${savepointName};`);
+  } catch (err) {
+    targetDb.exec(`ROLLBACK TO ${savepointName};`);
+    throw err;
+  }
+}
+function calculateReservedPointsSync(targetDb, participantId) {
+  const partRow = targetDb.prepare("SELECT id, points FROM participants WHERE id = ? LIMIT 1").get(participantId);
+  const currentPoints = partRow ? Number(partRow.points || 0) : 0;
+  const seqMissions = targetDb.prepare(`
+      SELECT id, title, sequence_order, unlock_points, completion_points, max_speed_bonus
+      FROM missions
+      WHERE sequence_order IS NOT NULL AND active = 1
+      ORDER BY sequence_order ASC
+    `).all();
+  const pmRows = targetDb.prepare("SELECT * FROM participant_missions WHERE participant_id = ?").all(participantId);
+  const pmByMissionId = /* @__PURE__ */ new Map();
+  for (const pm of pmRows) {
+    pmByMissionId.set(String(pm.mission_id), pm);
+  }
+  let totalReservedPoints = 0;
+  const missionBreakdown = [];
+  for (const m of seqMissions) {
+    const pm = pmByMissionId.get(m.id);
+    const seq = Number(m.sequence_order);
+    const unlockTx = findActiveTransactionByEventKeys(
+      participantId,
+      [`UNLOCK:${participantId}:${m.id}`, `UNLOCK:${participantId}:${m.id}:POST_SIM_REV`],
+      targetDb
+    );
+    const reversalTx = targetDb.prepare("SELECT id FROM points_transactions WHERE event_key = ? LIMIT 1").get(`REVERSAL:${participantId}:${m.id}`);
+    const validatedUnlockTx = findActiveTransactionByEventKeys(
+      participantId,
+      [
+        `UNLOCK_VALIDATED:${participantId}:${m.id}`,
+        `UNLOCK_VALIDATED:${participantId}:${m.id}:POST_SIM_REV`
+      ],
+      targetDb
+    );
+    const completeTx = findActiveTransactionByEventKeys(
+      participantId,
+      [`COMPLETE:${participantId}:${m.id}`, `COMPLETE:${participantId}:${m.id}:POST_SIM_REV`],
+      targetDb
+    );
+    const hasEffectiveUnlockPoints = Boolean(unlockTx) && !Boolean(reversalTx) || Boolean(validatedUnlockTx) || pm !== void 0 && Number(pm.unlock_points_awarded || 0) > 0;
+    const isCompleted = Boolean(completeTx) || pm !== void 0 && (String(pm.status) === "Conclu\xEDda" || Number(pm.completion_points_awarded || 0) > 0);
+    const remainingUnlock = hasEffectiveUnlockPoints ? 0 : Number(m.unlock_points ?? 0);
+    const remainingCompletion = isCompleted ? 0 : Number(m.completion_points ?? 0);
+    const maxBonus = Number(m.max_speed_bonus ?? 0);
+    const awardedBonus = pm ? Number(pm.speed_bonus_awarded || 0) : 0;
+    const remainingSpeedBonus = isCompleted ? 0 : Math.max(0, maxBonus - awardedBonus);
+    const totalMissionReserved = remainingUnlock + remainingCompletion + remainingSpeedBonus;
+    totalReservedPoints += totalMissionReserved;
+    let computedStatus = "Bloqueada";
+    const isAvailableOrUnlocked = seq === 1 || pm !== void 0 && String(pm.status) !== "Bloqueada";
+    if (isCompleted) {
+      computedStatus = "Conclu\xEDda";
+    } else if (isAvailableOrUnlocked) {
+      computedStatus = pm ? String(pm.status) : "Dispon\xEDvel";
+    }
+    missionBreakdown.push({
+      missionId: m.id,
+      sequenceOrder: seq,
+      title: m.title,
+      status: computedStatus,
+      remainingUnlock,
+      remainingCompletion,
+      remainingSpeedBonus,
+      totalMissionReserved
+    });
+  }
+  const freeMargin = Math.max(
+    0,
+    MAX_PARTICIPANT_POINTS_LIMIT - currentPoints - totalReservedPoints
+  );
+  return {
+    participantId,
+    currentPoints,
+    maxPoints: MAX_PARTICIPANT_POINTS_LIMIT,
+    totalReservedPoints,
+    freeMargin,
+    missionBreakdown
+  };
+}
+function creditPointsSync(targetDb, params) {
+  const row = targetDb.prepare("SELECT * FROM participants WHERE id = ?").get(params.participantId);
+  if (!row) return null;
+  const participant = mapParticipantRow(row);
+  if (participant.status === "Desclassificado" && params.sourceType !== "Ajuste Administrativo") {
+    return {
+      participant,
+      effectiveDelta: 0,
+      alreadyProcessed: false,
+      disqualified: true
+    };
+  }
+  if (params.eventKey) {
+    const existingTx = targetDb.prepare("SELECT id FROM points_transactions WHERE event_key = ? LIMIT 1").get(params.eventKey);
+    if (existingTx) {
+      return {
+        participant,
+        effectiveDelta: 0,
+        alreadyProcessed: true
+      };
+    }
+  }
+  const previousBalance = Math.max(0, Math.min(MAX_PARTICIPANT_POINTS_LIMIT, participant.points));
+  let effectiveDelta = 0;
+  if (params.pointsDelta >= 0) {
+    const remainingCap = Math.max(0, MAX_PARTICIPANT_POINTS_LIMIT - previousBalance);
+    effectiveDelta = Math.min(params.pointsDelta, remainingCap);
+  } else {
+    effectiveDelta = Math.max(params.pointsDelta, -previousBalance);
+  }
+  const newBalance = previousBalance + effectiveDelta;
+  const newMissionCount = params.incrementMissionCount ? participant.completedMissionsCount + 1 : participant.completedMissionsCount;
+  const visitedStartups = params.visitedStartupId && !participant.visitedStartupsIds.includes(params.visitedStartupId) ? [...participant.visitedStartupsIds, params.visitedStartupId] : participant.visitedStartupsIds;
+  const nowMs = params.nowMs ?? Date.now();
+  const nowStr = new Date(nowMs).toLocaleString("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+  targetDb.prepare(`
+      UPDATE participants
+      SET points = ?, completed_missions_count = ?, visited_startups_json = ?
+      WHERE id = ?
+    `).run(newBalance, newMissionCount, JSON.stringify(visitedStartups), participant.id);
+  const txId = `tx-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+  targetDb.prepare(`
+      INSERT INTO points_transactions (
+        id, participant_id, participant_name, source_type, source_title,
+        points_delta, previous_balance, new_balance, created_at, created_at_ms,
+        event_key, mission_id, source_completion_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+    txId,
+    participant.id,
+    participant.name,
+    params.sourceType,
+    params.sourceTitle,
+    effectiveDelta,
+    previousBalance,
+    newBalance,
+    nowStr,
+    nowMs,
+    params.eventKey || null,
+    params.missionId || null,
+    params.sourceCompletionId || null
+  );
+  recalculateRankingsSync(targetDb);
+  const updatedRow = targetDb.prepare("SELECT * FROM participants WHERE id = ?").get(participant.id);
+  return {
+    participant: mapParticipantRow(updatedRow),
+    effectiveDelta,
+    alreadyProcessed: false
+  };
+}
+function isEventTimersEnabledSync(targetDb) {
+  const settingsRow = targetDb.prepare("SELECT * FROM event_settings WHERE id = 1 LIMIT 1").get();
+  return resolveEventTimersEnabled({ eventSettingsRow: settingsRow });
+}
+function getParticipantMissionsSync(targetDb, participantId, nowMs) {
+  const partRow = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(participantId);
+  if (!partRow) return [];
+  const participant = mapParticipantRow(partRow);
+  if (participant.role === "PARTICIPANT") {
+    ensureFirstMissionUnlockedSync(targetDb, participant.id);
+  }
+  const baseMissionsRows = targetDb.prepare(
+    "SELECT * FROM missions WHERE sequence_order IS NOT NULL AND active = 1 ORDER BY sequence_order ASC"
+  ).all();
+  const pmRows = targetDb.prepare("SELECT * FROM participant_missions WHERE participant_id = ? ORDER BY sequence_order ASC").all(participant.id);
+  const pmByMissionId = /* @__PURE__ */ new Map();
+  for (const r of pmRows) {
+    pmByMissionId.set(String(r.mission_id), r);
+  }
+  const completedTrackSeqs = /* @__PURE__ */ new Set();
+  for (const mRow of baseMissionsRows) {
+    const mId = String(mRow.id);
+    const trackKey = String(mRow.track_id || "default");
+    const seq = Number(mRow.sequence_order);
+    const pm = pmByMissionId.get(mId);
+    const completeTx = findActiveTransactionByEventKeys(
+      participant.id,
+      [`COMPLETE:${participant.id}:${mId}`, `COMPLETE:${participant.id}:${mId}:POST_SIM_REV`],
+      targetDb
+    );
+    if (pm && String(pm.status) === "Conclu\xEDda" || completeTx) {
+      completedTrackSeqs.add(`${trackKey}:${seq}`);
+    }
+  }
+  const officialMapped = baseMissionsRows.map((mRow) => {
+    const m = mapMissionRow(mRow);
+    const trackKey = String(mRow.track_id || "default");
+    const seq = Number(mRow.sequence_order);
+    const pm = pmByMissionId.get(m.id);
+    const isCompleted = completedTrackSeqs.has(`${trackKey}:${seq}`);
+    let computedStatus = "Dispon\xEDvel";
+    if (isCompleted) {
+      computedStatus = "Conclu\xEDda";
+    } else if (seq > 1 && !completedTrackSeqs.has(`${trackKey}:${seq - 1}`)) {
+      computedStatus = "Bloqueada";
+    } else if (checkMissionBeforeAvailableFrom(mRow.available_from, nowMs).blocked) {
+      computedStatus = "Bloqueada";
+    } else {
+      const pmStatus = pm ? String(pm.status) : "Dispon\xEDvel";
+      if (pmStatus === "Aguardando valida\xE7\xE3o") {
+        computedStatus = "Aguardando valida\xE7\xE3o";
+      } else if (pmStatus === "Em andamento") {
+        computedStatus = "Em andamento";
+      } else {
+        computedStatus = "Dispon\xEDvel";
+      }
+    }
+    const isTimerEnabled = isEffectiveMissionTimerEnabled(
+      m.timerEnabled,
+      isEventTimersEnabledSync(targetDb)
+    );
+    const durationSeconds = !isTimerEnabled ? 0 : pm?.duration_seconds ? Number(pm.duration_seconds) : getMissionConfiguredDurationSecondsSync(targetDb, m.id);
+    const startedAtMs = isTimerEnabled && pm?.started_at_ms ? Number(pm.started_at_ms) : null;
+    const submittedAtMs = pm?.submitted_at_ms ? Number(pm.submitted_at_ms) : null;
+    const targetEndAtMs = !isTimerEnabled ? null : pm?.target_end_at_ms ? Number(pm.target_end_at_ms) : startedAtMs ? startedAtMs + durationSeconds * 1e3 : null;
+    const completedAtMs = pm?.completed_at_ms ? Number(pm.completed_at_ms) : null;
+    const speedBonusAwarded = isTimerEnabled ? Number(pm?.speed_bonus_awarded || 0) : 0;
+    const rawMaxBonus = Number(mRow.max_speed_bonus);
+    const missionMaxBonus = isTimerEnabled && Number.isInteger(rawMaxBonus) && rawMaxBonus >= 0 ? rawMaxBonus : 0;
+    let elapsedSeconds = 0;
+    let remainingSeconds = durationSeconds;
+    let isExpired = false;
+    let potentialSpeedBonus = missionMaxBonus;
+    if (!isTimerEnabled) {
+      elapsedSeconds = 0;
+      remainingSeconds = 0;
+      isExpired = false;
+      potentialSpeedBonus = 0;
+    } else if (isCompleted) {
+      if (startedAtMs && (submittedAtMs || completedAtMs)) {
+        const refEndMs = submittedAtMs ?? completedAtMs;
+        elapsedSeconds = Math.max(0, Math.round((refEndMs - startedAtMs) / 1e3));
+        remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+      } else {
+        elapsedSeconds = Number(pm?.elapsed_seconds || 0);
+        remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+      }
+      isExpired = remainingSeconds <= 0;
+      potentialSpeedBonus = 0;
+    } else if (computedStatus === "Aguardando valida\xE7\xE3o" && startedAtMs && submittedAtMs) {
+      elapsedSeconds = Math.max(0, Math.round((submittedAtMs - startedAtMs) / 1e3));
+      remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+      isExpired = remainingSeconds <= 0;
+      potentialSpeedBonus = isExpired || durationSeconds <= 0 ? 0 : Math.max(
+        0,
+        Math.min(
+          missionMaxBonus,
+          Math.round(missionMaxBonus * (remainingSeconds / durationSeconds))
+        )
+      );
+    } else if (startedAtMs && targetEndAtMs) {
+      elapsedSeconds = Math.max(0, Math.round((nowMs - startedAtMs) / 1e3));
+      remainingSeconds = Math.max(0, Math.ceil((targetEndAtMs - nowMs) / 1e3));
+      isExpired = remainingSeconds <= 0;
+      potentialSpeedBonus = isExpired || durationSeconds <= 0 ? 0 : Math.max(
+        0,
+        Math.min(
+          missionMaxBonus,
+          Math.round(missionMaxBonus * (remainingSeconds / durationSeconds))
+        )
+      );
+    }
+    return {
+      ...m,
+      status: computedStatus,
+      durationSeconds,
+      startedAtMs,
+      submittedAtMs,
+      targetEndAtMs,
+      completedAtMs,
+      elapsedSeconds,
+      remainingSeconds,
+      isExpired,
+      potentialSpeedBonus,
+      speedBonusAwarded,
+      serverTimeMs: nowMs
+    };
+  });
+  const extraEvidenceRows = targetDb.prepare(
+    "SELECT * FROM missions WHERE sequence_order IS NULL AND active = 1 AND requires_evidence = 1 ORDER BY rowid ASC"
+  ).all();
+  const extraMapped = extraEvidenceRows.map((mRow) => {
+    const m = mapMissionRow(mRow);
+    const pm = pmByMissionId.get(m.id);
+    const subRow = targetDb.prepare(
+      "SELECT status FROM mission_completions WHERE participant_id = ? AND mission_id = ? ORDER BY rowid DESC LIMIT 1"
+    ).get(participant.id, m.id);
+    let computedStatus = "Dispon\xEDvel";
+    if (pm && String(pm.status) === "Conclu\xEDda" || subRow?.status === "Aprovada") {
+      computedStatus = "Conclu\xEDda";
+    } else if (subRow?.status === "Pendente") {
+      computedStatus = "Aguardando valida\xE7\xE3o";
+    }
+    return {
+      ...m,
+      status: computedStatus,
+      serverTimeMs: nowMs
+    };
+  });
+  return [...officialMapped, ...extraMapped];
+}
+function startMissionSync(targetDb, participantId, missionId, nowMs) {
+  targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+  try {
+    const partRow = targetDb.prepare("SELECT status FROM participants WHERE id = ? LIMIT 1").get(participantId);
+    if (partRow && String(partRow.status) === "Desclassificado") {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 403,
+        errorCode: "PARTICIPANT_DISQUALIFIED",
+        error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+      };
+    }
+    ensureFirstMissionUnlockedSync(targetDb, participantId);
+    const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? LIMIT 1").get(missionId);
+    if (!missionRow || !missionRow.active || missionRow.sequence_order === null) {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 404,
+        errorCode: "MISSION_NOT_FOUND",
+        error: "Miss\xE3o n\xE3o encontrada ou inativa."
+      };
+    }
+    const seqOrder = Number(missionRow.sequence_order);
+    const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+    if (seqOrder > 1) {
+      const prevMission = targetDb.prepare(
+        "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND active = 1 LIMIT 1"
+      ).get(missionTrackKey, seqOrder - 1);
+      if (prevMission) {
+        const prevCompleteTx = findActiveTransactionByEventKeys(
+          participantId,
+          [
+            `COMPLETE:${participantId}:${prevMission.id}`,
+            `COMPLETE:${participantId}:${prevMission.id}:POST_SIM_REV`
+          ],
+          targetDb
+        );
+        const prevPm = targetDb.prepare(
+          "SELECT status FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+        ).get(participantId, prevMission.id);
+        const isPrevCompleted = Boolean(prevCompleteTx) || prevPm && String(prevPm.status) === "Conclu\xEDda";
+        if (!isPrevCompleted) {
+          targetDb.exec("ROLLBACK;");
+          return {
+            ok: false,
+            httpStatus: 403,
+            errorCode: "MISSION_LOCKED",
+            error: `Miss\xE3o bloqueada: conclua e aguarde a aprova\xE7\xE3o da Miss\xE3o 0${seqOrder - 1} ("${prevMission.title}") para desbloquear esta miss\xE3o.`
+          };
+        }
+      }
+    }
+    const availabilityCheck = checkMissionBeforeAvailableFrom(missionRow.available_from, nowMs);
+    if (availabilityCheck.blocked) {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 403,
+        errorCode: "MISSION_NOT_AVAILABLE_YET",
+        error: `Esta miss\xE3o estar\xE1 dispon\xEDvel somente a partir do hor\xE1rio autorizado (${availabilityCheck.availableFromIso}).`
+      };
+    }
+    const eventTimersEnabled = isEventTimersEnabledSync(targetDb);
+    const isTimerEnabled = isEffectiveMissionTimerEnabled(
+      missionRow.timer_enabled,
+      eventTimersEnabled
+    );
+    if (!isTimerEnabled) {
+      const currentPm2 = targetDb.prepare(
+        "SELECT * FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+      ).get(participantId, missionId);
+      if (currentPm2 && String(currentPm2.status) === "Conclu\xEDda") {
+        targetDb.exec("ROLLBACK;");
+        return {
+          ok: false,
+          httpStatus: 409,
+          errorCode: "ALREADY_COMPLETED",
+          error: "Esta miss\xE3o j\xE1 foi conclu\xEDda anteriormente."
+        };
+      }
+      if (currentPm2 && String(currentPm2.status) === "Aguardando valida\xE7\xE3o") {
+        targetDb.exec("ROLLBACK;");
+        return {
+          ok: false,
+          httpStatus: 409,
+          errorCode: "AWAITING_VALIDATION",
+          error: "Sua evid\xEAncia j\xE1 foi enviada e est\xE1 aguardando an\xE1lise administrativa."
+        };
+      }
+      if (!currentPm2) {
+        targetDb.prepare(`
+            INSERT OR IGNORE INTO participant_missions (
+              id, participant_id, mission_id, sequence_order, status,
+              started_at_ms, speed_bonus_awarded
+            ) VALUES (?, ?, ?, ?, 'Em andamento', NULL, 0)
+          `).run(`pm-${participantId}-${missionId}`, participantId, missionId, seqOrder);
+      }
+      targetDb.prepare(`
+          UPDATE participant_missions
+          SET status = 'Em andamento',
+              started_at_ms = NULL
+          WHERE participant_id = ?
+            AND mission_id = ?
+            AND status IN ('Dispon\xEDvel', 'Em andamento')
+        `).run(participantId, missionId);
+      targetDb.exec("COMMIT;");
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          success: true,
+          missionId,
+          status: "Em andamento",
+          startedAtMs: null,
+          durationSeconds: 0,
+          targetEndAtMs: null,
+          elapsedSeconds: 0,
+          remainingSeconds: 0,
+          isExpired: false,
+          potentialSpeedBonus: 0,
+          serverTimeMs: nowMs
+        }
+      };
+    }
+    const otherActivePm = targetDb.prepare(`
+        SELECT pm.mission_id, pm.target_end_at_ms, m.title
+        FROM participant_missions pm
+        INNER JOIN missions m ON m.id = pm.mission_id
+        WHERE pm.participant_id = ?
+          AND pm.status = 'Em andamento'
+          AND pm.started_at_ms IS NOT NULL
+          AND pm.mission_id != ?
+          AND m.active = 1
+        LIMIT 1
+      `).get(participantId, missionId);
+    if (otherActivePm) {
+      const otherTargetEnd = otherActivePm.target_end_at_ms ? Number(otherActivePm.target_end_at_ms) : null;
+      const otherIsStillRunning = otherTargetEnd === null || nowMs < otherTargetEnd;
+      if (otherIsStillRunning) {
+        targetDb.exec("ROLLBACK;");
+        return {
+          ok: false,
+          httpStatus: 409,
+          errorCode: "ACTIVE_TIMER_CONFLICT",
+          error: `Voc\xEA j\xE1 possui uma miss\xE3o em andamento ("${otherActivePm.title}"). Envie a evid\xEAncia dela antes de iniciar outra miss\xE3o.`
+        };
+      }
+    }
+    const currentPm = targetDb.prepare(
+      "SELECT * FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+    ).get(participantId, missionId);
+    if (currentPm && String(currentPm.status) === "Conclu\xEDda") {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 409,
+        errorCode: "ALREADY_COMPLETED",
+        error: "Esta miss\xE3o j\xE1 foi conclu\xEDda anteriormente."
+      };
+    }
+    if (currentPm && String(currentPm.status) === "Aguardando valida\xE7\xE3o") {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 409,
+        errorCode: "AWAITING_VALIDATION",
+        error: "Sua evid\xEAncia j\xE1 foi enviada e est\xE1 aguardando an\xE1lise administrativa."
+      };
+    }
+    const durationSeconds = currentPm?.duration_seconds ? Number(currentPm.duration_seconds) : getMissionConfiguredDurationSecondsSync(targetDb, missionId);
+    const targetEndAtMs = currentPm?.target_end_at_ms ? Number(currentPm.target_end_at_ms) : nowMs + durationSeconds * 1e3;
+    targetDb.prepare(`
+        UPDATE participant_missions
+        SET status = 'Em andamento',
+            started_at_ms = COALESCE(started_at_ms, ?),
+            duration_seconds = COALESCE(duration_seconds, ?),
+            target_end_at_ms = COALESCE(target_end_at_ms, ?)
+        WHERE participant_id = ? AND mission_id = ?
+      `).run(nowMs, durationSeconds, targetEndAtMs, participantId, missionId);
+    const updatedPm = targetDb.prepare(
+      "SELECT * FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+    ).get(participantId, missionId);
+    const effectiveStartedAtMs = Number(updatedPm.started_at_ms || nowMs);
+    const effectiveDurationSeconds = Number(updatedPm.duration_seconds || durationSeconds);
+    const effectiveTargetEndAtMs = Number(updatedPm.target_end_at_ms || targetEndAtMs);
+    const elapsedSeconds = Math.max(0, Math.round((nowMs - effectiveStartedAtMs) / 1e3));
+    const remainingSeconds = Math.max(0, Math.ceil((effectiveTargetEndAtMs - nowMs) / 1e3));
+    const isExpired = remainingSeconds <= 0;
+    const rawBonus = missionRow.max_speed_bonus;
+    if (rawBonus === null || rawBonus === void 0 || !Number.isInteger(Number(rawBonus)) || Number(rawBonus) < 0) {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 500,
+        errorCode: "INVALID_CIRCUIT_SCORING",
+        error: `Erro cont\xE1bil: a miss\xE3o oficial "${missionRow.title}" n\xE3o possui max_speed_bonus din\xE2mico v\xE1lido no banco.`
+      };
+    }
+    const missionMaxBonus = Number(rawBonus);
+    const potentialSpeedBonus = isExpired || effectiveDurationSeconds <= 0 ? 0 : Math.max(
+      0,
+      Math.min(
+        missionMaxBonus,
+        Math.round(missionMaxBonus * (remainingSeconds / effectiveDurationSeconds))
+      )
+    );
+    targetDb.exec("COMMIT;");
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        success: true,
+        missionId,
+        status: "Em andamento",
+        startedAtMs: effectiveStartedAtMs,
+        durationSeconds: effectiveDurationSeconds,
+        targetEndAtMs: effectiveTargetEndAtMs,
+        serverTimeMs: nowMs,
+        elapsedSeconds,
+        remainingSeconds,
+        potentialSpeedBonus,
+        isExpired,
+        message: `Miss\xE3o "${missionRow.title}" iniciada! Tempo de execu\xE7\xE3o: ${Math.round(effectiveDurationSeconds / 60)} min.`
+      }
+    };
+  } catch (err) {
+    try {
+      targetDb.exec("ROLLBACK;");
+    } catch {
+    }
+    throw err;
+  }
+}
+function getMissionTimerSync(targetDb, participantId, missionId, nowMs) {
+  const pm = targetDb.prepare(
+    "SELECT * FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+  ).get(participantId, missionId);
+  const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? LIMIT 1").get(missionId);
+  if (!missionRow) {
+    return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada" };
+  }
+  const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
+  const rawMaxBonus = missionRow.max_speed_bonus;
+  if (isOfficial && (rawMaxBonus === null || rawMaxBonus === void 0 || !Number.isInteger(Number(rawMaxBonus)) || Number(rawMaxBonus) < 0)) {
+    return {
+      ok: false,
+      httpStatus: 500,
+      code: "INVALID_CIRCUIT_SCORING",
+      error: `Erro cont\xE1bil: a miss\xE3o oficial "${missionRow.title}" n\xE3o possui max_speed_bonus din\xE2mico v\xE1lido no banco.`
+    };
+  }
+  const isTimerEnabled = isEffectiveMissionTimerEnabled(
+    missionRow.timer_enabled,
+    isEventTimersEnabledSync(targetDb)
+  );
+  const missionMaxBonus = !isTimerEnabled ? 0 : isOfficial ? Number(rawMaxBonus) : Number.isInteger(Number(rawMaxBonus)) && Number(rawMaxBonus) >= 0 ? Number(rawMaxBonus) : 0;
+  const durationSeconds = !isTimerEnabled ? 0 : pm?.duration_seconds ? Number(pm.duration_seconds) : getMissionConfiguredDurationSecondsSync(targetDb, missionId);
+  if (!isTimerEnabled || !pm || !pm.started_at_ms) {
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        missionId,
+        status: pm ? String(pm.status) : "Dispon\xEDvel",
+        startedAtMs: null,
+        submittedAtMs: pm?.submitted_at_ms ? Number(pm.submitted_at_ms) : null,
+        durationSeconds,
+        targetEndAtMs: null,
+        serverTimeMs: nowMs,
+        elapsedSeconds: 0,
+        remainingSeconds: durationSeconds,
+        potentialSpeedBonus: missionMaxBonus,
+        speedBonusAwarded: 0,
+        isExpired: false
+      }
+    };
+  }
+  const startedAtMs = Number(pm.started_at_ms);
+  const submittedAtMs = pm.submitted_at_ms ? Number(pm.submitted_at_ms) : null;
+  const targetEndAtMs = pm.target_end_at_ms ? Number(pm.target_end_at_ms) : startedAtMs + durationSeconds * 1e3;
+  const pmStatus = String(pm.status);
+  const isCompleted = pmStatus === "Conclu\xEDda";
+  const isAwaitingValidation = pmStatus === "Aguardando valida\xE7\xE3o";
+  let elapsedSeconds = 0;
+  let remainingSeconds = durationSeconds;
+  if (isCompleted && (submittedAtMs || pm.completed_at_ms)) {
+    const refEndMs = submittedAtMs ?? Number(pm.completed_at_ms);
+    elapsedSeconds = Math.max(0, Math.round((refEndMs - startedAtMs) / 1e3));
+    remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+  } else if (isAwaitingValidation && submittedAtMs) {
+    elapsedSeconds = Math.max(0, Math.round((submittedAtMs - startedAtMs) / 1e3));
+    remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+  } else {
+    elapsedSeconds = Math.max(0, Math.round((nowMs - startedAtMs) / 1e3));
+    remainingSeconds = Math.max(0, Math.ceil((targetEndAtMs - nowMs) / 1e3));
+  }
+  const isExpired = remainingSeconds <= 0;
+  const potentialSpeedBonus = isCompleted || isExpired || durationSeconds <= 0 ? 0 : Math.max(
+    0,
+    Math.min(
+      missionMaxBonus,
+      Math.round(missionMaxBonus * (remainingSeconds / durationSeconds))
+    )
+  );
+  return {
+    ok: true,
+    httpStatus: 200,
+    data: {
+      missionId,
+      status: pmStatus,
+      startedAtMs,
+      submittedAtMs,
+      durationSeconds,
+      targetEndAtMs,
+      serverTimeMs: nowMs,
+      elapsedSeconds,
+      remainingSeconds,
+      potentialSpeedBonus,
+      speedBonusAwarded: Number(pm.speed_bonus_awarded || 0),
+      isExpired
+    }
+  };
+}
+function completeSequentialMissionSync(targetDb, params) {
+  const nowMs = params.nowMs ?? Date.now();
+  targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+  try {
+    const partRow = targetDb.prepare("SELECT status FROM participants WHERE id = ? LIMIT 1").get(params.participantId);
+    if (partRow && String(partRow.status) === "Desclassificado") {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 403,
+        status: "PARTICIPANT_DISQUALIFIED",
+        code: "PARTICIPANT_DISQUALIFIED",
+        message: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+      };
+    }
+    ensureFirstMissionUnlockedSync(targetDb, params.participantId);
+    const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? LIMIT 1").get(params.missionId);
+    if (!missionRow) {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 404,
+        status: "INVALID_MISSION",
+        message: "Miss\xE3o n\xE3o encontrada no banco SQLite."
+      };
+    }
+    const mission = mapMissionRow(missionRow);
+    if (params.enforceNoEvidenceRequired) {
+      const availCheck = checkMissionBeforeAvailableFrom(missionRow.available_from, nowMs);
+      if (availCheck.blocked) {
+        targetDb.exec("ROLLBACK;");
+        return {
+          ok: false,
+          httpStatus: 403,
+          status: "MISSION_NOT_AVAILABLE_YET",
+          code: "MISSION_NOT_AVAILABLE_YET",
+          availableFrom: availCheck.availableFromIso,
+          message: `A miss\xE3o "${mission.title}" s\xF3 ser\xE1 liberada no hor\xE1rio autorizado do evento.`
+        };
+      }
+      if (mission.requiresEvidence) {
+        targetDb.exec("ROLLBACK;");
+        return {
+          ok: false,
+          httpStatus: 400,
+          status: "EVIDENCE_REQUIRED",
+          message: `A miss\xE3o "${mission.title}" exige o envio e a aprova\xE7\xE3o administrativa de evid\xEAncia antes da conclus\xE3o.`
+        };
+      }
+    }
+    const seqOrder = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0 ? Number(missionRow.sequence_order) : null;
+    if (!mission.active || seqOrder === null) {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 400,
+        status: "INVALID_MISSION",
+        message: `A miss\xE3o "${mission.title}" n\xE3o faz parte da trilha ativa no momento.`
+      };
+    }
+    const baseCompleteEventKey = `COMPLETE:${params.participantId}:${mission.id}`;
+    const completeEventKey = resolveNextIdempotentEventKey(
+      params.participantId,
+      baseCompleteEventKey,
+      `${baseCompleteEventKey}:POST_SIM_REV`,
+      targetDb
+    );
+    const existingCompleteTx = findActiveTransactionByEventKeys(
+      params.participantId,
+      [baseCompleteEventKey, `${baseCompleteEventKey}:POST_SIM_REV`],
+      targetDb
+    );
+    const pmRow = targetDb.prepare(
+      "SELECT * FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+    ).get(params.participantId, mission.id);
+    if (existingCompleteTx || pmRow && String(pmRow.status) === "Conclu\xEDda") {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 409,
+        status: "ALREADY_USED",
+        alreadyUsed: true,
+        alreadyCompleted: true,
+        message: `A miss\xE3o "${mission.title}" j\xE1 foi conclu\xEDda anteriormente e seus pontos j\xE1 foram creditados.`
+      };
+    }
+    const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+    if (seqOrder > 1) {
+      const prevMissionRow = targetDb.prepare(
+        "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND active = 1 LIMIT 1"
+      ).get(missionTrackKey, seqOrder - 1);
+      if (prevMissionRow) {
+        const prevCompleteTx = findActiveTransactionByEventKeys(
+          params.participantId,
+          [
+            `COMPLETE:${params.participantId}:${prevMissionRow.id}`,
+            `COMPLETE:${params.participantId}:${prevMissionRow.id}:POST_SIM_REV`
+          ],
+          targetDb
+        );
+        const prevPm = targetDb.prepare(
+          "SELECT status FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+        ).get(params.participantId, prevMissionRow.id);
+        const isPrevCompleted = Boolean(prevCompleteTx) || prevPm && String(prevPm.status) === "Conclu\xEDda";
+        if (!isPrevCompleted) {
+          targetDb.exec("ROLLBACK;");
+          return {
+            ok: false,
+            httpStatus: 403,
+            status: "MISSION_LOCKED",
+            message: `Bloqueio sequencial: conclua primeiro a Miss\xE3o 0${seqOrder - 1} ("${prevMissionRow.title}") antes de realizar a Miss\xE3o 0${seqOrder}.`
+          };
+        }
+      }
+    }
+    if (params.qrCodeRow) {
+      const existingScan = targetDb.prepare("SELECT id FROM qr_scans WHERE qr_code_id = ? AND participant_id = ? LIMIT 1").get(params.qrCodeRow.id, params.participantId);
+      if (existingScan) {
+        targetDb.exec("ROLLBACK;");
+        return {
+          ok: false,
+          httpStatus: 409,
+          status: "ALREADY_USED",
+          alreadyUsed: true,
+          alreadyCompleted: true,
+          message: `C\xF3digo ${params.qrCodeRow.code} j\xE1 utilizado! Voc\xEA j\xE1 concluiu a miss\xE3o "${mission.title}".`
+        };
+      }
+      targetDb.prepare("UPDATE qr_codes SET scans_count = scans_count + 1 WHERE id = ?").run(params.qrCodeRow.id);
+      targetDb.prepare(
+        "INSERT INTO qr_scans (id, qr_code_id, participant_id, scanned_at) VALUES (?, ?, ?, ?)"
+      ).run(
+        `scan-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+        params.qrCodeRow.id,
+        params.participantId,
+        new Date(nowMs).toISOString()
+      );
+    }
+    const completionSourceTitle = params.qrCodeRow ? `Conclus\xE3o (${params.qrCodeRow.code}): ${mission.title}` : `Conclus\xE3o: ${mission.title}`;
+    const rawUnlock = missionRow.unlock_points;
+    const rawCompletion = missionRow.completion_points;
+    const rawBonus = missionRow.max_speed_bonus;
+    if (rawUnlock === null || rawUnlock === void 0 || rawCompletion === null || rawCompletion === void 0 || rawBonus === null || rawBonus === void 0 || !Number.isInteger(Number(rawUnlock)) || Number(rawUnlock) < 0 || !Number.isInteger(Number(rawCompletion)) || Number(rawCompletion) <= 0 || !Number.isInteger(Number(rawBonus)) || Number(rawBonus) < 0) {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 500,
+        status: "INVALID_CIRCUIT_SCORING",
+        message: `Erro cont\xE1bil: a miss\xE3o oficial "${mission.title}" (ID: ${mission.id}) n\xE3o possui valores din\xE2micos v\xE1lidos de pontua\xE7\xE3o no banco.`
+      };
+    }
+    const missionUnlockPoints = Number(rawUnlock);
+    const missionCompletionPoints = Number(rawCompletion);
+    const missionMaxSpeedBonus = Number(rawBonus);
+    const missionTimerEnabled = isEffectiveMissionTimerEnabled(
+      missionRow.timer_enabled,
+      isEventTimersEnabledSync(targetDb)
+    );
+    const startedAtMs = missionTimerEnabled && pmRow?.started_at_ms ? Number(pmRow.started_at_ms) : null;
+    const submittedAtMs = pmRow?.submitted_at_ms ? Number(pmRow.submitted_at_ms) : null;
+    const durationSeconds = !missionTimerEnabled ? 0 : pmRow?.duration_seconds ? Number(pmRow.duration_seconds) : getMissionConfiguredDurationSecondsSync(targetDb, mission.id);
+    let elapsedSeconds = 0;
+    let speedBonus = 0;
+    if (missionTimerEnabled && startedAtMs && missionMaxSpeedBonus > 0) {
+      const effectiveEndMs = submittedAtMs ?? nowMs;
+      elapsedSeconds = Math.max(0, Math.round((effectiveEndMs - startedAtMs) / 1e3));
+      const remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+      if (remainingSeconds > 0 && durationSeconds > 0) {
+        speedBonus = Math.round(missionMaxSpeedBonus * (remainingSeconds / durationSeconds));
+        speedBonus = Math.max(0, Math.min(missionMaxSpeedBonus, speedBonus));
+      }
+    }
+    let awardedUnlockPoints = 0;
+    let newlyCreditedUnlockPoints = 0;
+    {
+      const legacyUnlockTx = findActiveTransactionByEventKeys(
+        params.participantId,
+        [
+          `UNLOCK:${params.participantId}:${mission.id}`,
+          `UNLOCK:${params.participantId}:${mission.id}:POST_SIM_REV`
+        ],
+        targetDb
+      );
+      const reversalTx = targetDb.prepare("SELECT id FROM points_transactions WHERE event_key = ? LIMIT 1").get(`REVERSAL:${params.participantId}:${mission.id}`);
+      const validatedUnlockTx = findActiveTransactionByEventKeys(
+        params.participantId,
+        [
+          `UNLOCK_VALIDATED:${params.participantId}:${mission.id}`,
+          `UNLOCK_VALIDATED:${params.participantId}:${mission.id}:POST_SIM_REV`
+        ],
+        targetDb
+      );
+      const hasEffectiveUnlock = Boolean(legacyUnlockTx) && !Boolean(reversalTx) || Boolean(validatedUnlockTx);
+      if (!hasEffectiveUnlock) {
+        const baseUnlockKey = Boolean(reversalTx) ? `UNLOCK_VALIDATED:${params.participantId}:${mission.id}` : `UNLOCK:${params.participantId}:${mission.id}`;
+        const unlockEventKey = resolveNextIdempotentEventKey(
+          params.participantId,
+          baseUnlockKey,
+          `${baseUnlockKey}:POST_SIM_REV`,
+          targetDb
+        );
+        const unlockCredit = creditPointsSync(targetDb, {
+          participantId: params.participantId,
+          pointsDelta: missionUnlockPoints,
+          sourceType: "Miss\xE3o",
+          sourceTitle: `Desbloqueio: ${mission.title}`,
+          incrementMissionCount: false,
+          eventKey: unlockEventKey,
+          missionId: mission.id,
+          sourceCompletionId: params.sourceCompletionId,
+          nowMs
+        });
+        newlyCreditedUnlockPoints = unlockCredit?.effectiveDelta ?? 0;
+        awardedUnlockPoints = newlyCreditedUnlockPoints;
+      } else {
+        awardedUnlockPoints = validatedUnlockTx ? Number(validatedUnlockTx.points_delta) : Number(legacyUnlockTx?.points_delta || missionUnlockPoints);
+      }
+    }
+    const completionCredit = creditPointsSync(targetDb, {
+      participantId: params.participantId,
+      pointsDelta: missionCompletionPoints,
+      sourceType: params.sourceType,
+      sourceTitle: completionSourceTitle,
+      visitedStartupId: mission.startupId,
+      incrementMissionCount: true,
+      eventKey: completeEventKey,
+      missionId: mission.id,
+      sourceCompletionId: params.sourceCompletionId,
+      nowMs
+    });
+    const awardedCompletionPoints = completionCredit?.effectiveDelta ?? 0;
+    let awardedSpeedBonus = 0;
+    if (speedBonus > 0) {
+      const speedBonusEventKey = resolveNextIdempotentEventKey(
+        params.participantId,
+        `SPEED_BONUS:${params.participantId}:${mission.id}`,
+        `SPEED_BONUS:${params.participantId}:${mission.id}:POST_SIM_REV`,
+        targetDb
+      );
+      const bonusCredit = creditPointsSync(targetDb, {
+        participantId: params.participantId,
+        pointsDelta: speedBonus,
+        sourceType: "Miss\xE3o",
+        sourceTitle: `B\xF4nus de Velocidade (+${speedBonus} pts): ${mission.title}`,
+        incrementMissionCount: false,
+        eventKey: speedBonusEventKey,
+        missionId: mission.id,
+        sourceCompletionId: params.sourceCompletionId,
+        nowMs
+      });
+      awardedSpeedBonus = bonusCredit?.effectiveDelta ?? 0;
+    }
+    targetDb.prepare(`
+        UPDATE participant_missions
+        SET status = 'Conclu\xEDda',
+            completed_at_ms = ?,
+            elapsed_seconds = ?,
+            unlock_points_awarded = ?,
+            completion_points_awarded = ?,
+            speed_bonus_awarded = ?,
+            total_points_awarded = ? + ? + ?
+        WHERE participant_id = ? AND mission_id = ?
+      `).run(
+      nowMs,
+      elapsedSeconds,
+      awardedUnlockPoints,
+      awardedCompletionPoints,
+      awardedSpeedBonus,
+      awardedUnlockPoints,
+      awardedCompletionPoints,
+      awardedSpeedBonus,
+      params.participantId,
+      mission.id
+    );
+    let nextMissionUnlockedTitle = null;
+    const nextMissionRow = targetDb.prepare(
+      "SELECT * FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND active = 1 LIMIT 1"
+    ).get(missionTrackKey, seqOrder + 1);
+    if (nextMissionRow) {
+      const nextMissionId = String(nextMissionRow.id);
+      const nextMissionTitle = String(nextMissionRow.title);
+      const rawNextUnlock = nextMissionRow.unlock_points;
+      if (rawNextUnlock === null || rawNextUnlock === void 0 || !Number.isInteger(Number(rawNextUnlock)) || Number(rawNextUnlock) < 0) {
+        targetDb.exec("ROLLBACK;");
+        return {
+          ok: false,
+          httpStatus: 500,
+          status: "INVALID_CIRCUIT_SCORING",
+          message: `Erro cont\xE1bil: a pr\xF3xima miss\xE3o oficial "${nextMissionTitle}" n\xE3o possui pontua\xE7\xE3o din\xE2mica de desbloqueio v\xE1lida.`
+        };
+      }
+      nextMissionUnlockedTitle = nextMissionTitle;
+      targetDb.prepare(`
+          INSERT INTO participant_missions (
+            id, participant_id, mission_id, sequence_order, status,
+            unlocked_at_ms, unlock_points_awarded, completion_points_awarded,
+            speed_bonus_awarded, total_points_awarded
+          ) VALUES (?, ?, ?, ?, 'Dispon\xEDvel', ?, 0, 0, 0, 0)
+          ON CONFLICT(participant_id, mission_id) DO UPDATE SET
+            status = CASE WHEN participant_missions.status = 'Conclu\xEDda' THEN 'Conclu\xEDda' ELSE 'Dispon\xEDvel' END,
+            unlocked_at_ms = COALESCE(participant_missions.unlocked_at_ms, excluded.unlocked_at_ms)
+        `).run(`pm-${params.participantId}-${nextMissionId}`, params.participantId, nextMissionId, seqOrder + 1, nowMs);
+    }
+    targetDb.exec("COMMIT;");
+    const updatedParticipant = targetDb.prepare("SELECT * FROM participants WHERE id = ?").get(params.participantId);
+    const totalMissionPoints = newlyCreditedUnlockPoints + awardedCompletionPoints + awardedSpeedBonus;
+    return {
+      ok: true,
+      httpStatus: 200,
+      status: "VALIDATED",
+      missionId: mission.id,
+      missionTitle: mission.title,
+      completionPointsAwarded: awardedCompletionPoints,
+      speedBonusAwarded: awardedSpeedBonus,
+      unlockPointsAwarded: 0,
+      initialUnlockPointsAwarded: newlyCreditedUnlockPoints,
+      missionPointsAwarded: totalMissionPoints,
+      pointsAwarded: totalMissionPoints,
+      nextMissionUnlocked: nextMissionUnlockedTitle,
+      participant: mapParticipantRow(updatedParticipant),
+      message: `Miss\xE3o "${mission.title}" conclu\xEDda (+${awardedCompletionPoints} pts)${newlyCreditedUnlockPoints > 0 ? ` +${newlyCreditedUnlockPoints} pts de desbloqueio` : ""}.`
+    };
+  } catch (err) {
+    try {
+      targetDb.exec("ROLLBACK;");
+    } catch {
+    }
+    if (String(err?.message || "").includes("UNIQUE constraint failed")) {
+      return {
+        ok: false,
+        httpStatus: 409,
+        status: "ALREADY_USED",
+        alreadyUsed: true,
+        alreadyCompleted: true,
+        message: "Esta opera\xE7\xE3o j\xE1 foi registrada anteriormente (prote\xE7\xE3o contra duplicidade)."
+      };
+    }
+    throw err;
+  }
+}
+function completeExtraMissionSync(targetDb, params) {
+  const nowMs = params.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+  try {
+    const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? LIMIT 1").get(params.missionId);
+    if (!missionRow) {
+      targetDb.exec("ROLLBACK;");
+      return { ok: false, httpStatus: 404, error: "Miss\xE3o extra n\xE3o encontrada." };
+    }
+    const participantRow = targetDb.prepare(
+      "SELECT id, name, status, points, completed_missions_count, visited_startups_json FROM participants WHERE id = ? LIMIT 1"
+    ).get(params.participantId);
+    if (!participantRow) {
+      targetDb.exec("ROLLBACK;");
+      return { ok: false, httpStatus: 404, error: "Participante n\xE3o encontrado para conclus\xE3o." };
+    }
+    if (String(participantRow.status) === "Desclassificado") {
+      targetDb.exec("ROLLBACK;");
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: "PARTICIPANT_DISQUALIFIED",
+        error: "Participante desclassificado n\xE3o pode acumular pontos competitivos."
+      };
+    }
+    const baseEventKey = `COMPLETE:${params.participantId}:${params.missionId}`;
+    const existingTx = findActiveTransactionByEventKeys(
+      params.participantId,
+      [baseEventKey, `${baseEventKey}:POST_SIM_REV`],
+      targetDb
+    );
+    const prevPoints = Number(participantRow.points || 0);
+    const requestedPts = Math.max(0, Math.trunc(Number(missionRow.points || 0)));
+    const reservation = calculateReservedPointsSync(targetDb, params.participantId);
+    const maxAllowedByReserve = Math.max(0, reservation.freeMargin);
+    const pointsDelta = existingTx ? 0 : Math.max(
+      0,
+      Math.min(requestedPts, maxAllowedByReserve, MAX_PARTICIPANT_POINTS_LIMIT - prevPoints)
+    );
+    const newPoints = prevPoints + pointsDelta;
+    const existingPm = targetDb.prepare(
+      "SELECT id FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+    ).get(params.participantId, params.missionId);
+    if (existingPm) {
+      targetDb.prepare(
+        `UPDATE participant_missions
+           SET status = 'Conclu\xEDda', completed_at_ms = ?, completion_points_awarded = ?, total_points_awarded = ?
+           WHERE id = ?`
+      ).run(nowMs, pointsDelta, pointsDelta, existingPm.id);
+    } else {
+      targetDb.prepare(
+        `INSERT INTO participant_missions (
+             id, participant_id, mission_id, sequence_order, status, unlocked_at_ms, completed_at_ms,
+             completion_points_awarded, total_points_awarded
+           ) VALUES (?, ?, ?, 0, 'Conclu\xEDda', ?, ?, ?, ?)`
+      ).run(
+        `pm-${params.participantId}-${params.missionId}`,
+        params.participantId,
+        params.missionId,
+        nowMs,
+        nowMs,
+        pointsDelta,
+        pointsDelta
+      );
+    }
+    if (pointsDelta > 0) {
+      const eventKey = resolveNextIdempotentEventKey(
+        params.participantId,
+        baseEventKey,
+        `${baseEventKey}:POST_SIM_REV`,
+        targetDb
+      );
+      const visitedList = (() => {
+        try {
+          const parsed = JSON.parse(participantRow.visited_startups_json || "[]");
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      })();
+      const startupId = String(missionRow.startup_id || "");
+      if (startupId && !visitedList.includes(startupId)) {
+        visitedList.push(startupId);
+      }
+      targetDb.prepare(
+        `UPDATE participants
+           SET points = ?, completed_missions_count = completed_missions_count + 1, visited_startups_json = ?
+           WHERE id = ?`
+      ).run(newPoints, JSON.stringify(visitedList), params.participantId);
+      targetDb.prepare(
+        `INSERT INTO points_transactions (
+             id, participant_id, participant_name, source_type, source_title,
+             points_delta, previous_balance, new_balance, created_at, created_at_ms,
+             event_key, mission_id, source_completion_id
+           ) VALUES (?, ?, ?, 'Miss\xE3o', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        `tx-${nowMs}-${Math.floor(Math.random() * 1e4)}`,
+        params.participantId,
+        participantRow.name,
+        `Miss\xE3o Extra: ${String(missionRow.title || "Miss\xE3o Extra")}`,
+        pointsDelta,
+        prevPoints,
+        newPoints,
+        nowIso,
+        nowMs,
+        eventKey,
+        params.missionId,
+        params.sourceCompletionId || null
+      );
+      recalculateRankingsSync(targetDb);
+    }
+    targetDb.exec("COMMIT;");
+    return { ok: true, httpStatus: 200, pointsAwarded: pointsDelta };
+  } catch (err) {
+    try {
+      targetDb.exec("ROLLBACK;");
+    } catch {
+    }
+    throw err;
+  }
+}
+
+// server/repositories/missionEngine/missionEngineRepository.ts
+var cachedSqliteRepo3 = null;
+var cachedPgRepo3 = null;
+function getMissionEngineRepository(env = process.env) {
+  const driver = resolveDbDriver(env);
+  if (driver === "postgres") {
+    if (!cachedPgRepo3) {
+      cachedPgRepo3 = createPgMissionEngineRepository(getPgPool(env));
+    }
+    return cachedPgRepo3;
+  }
+  if (!cachedSqliteRepo3) {
+    cachedSqliteRepo3 = createSqliteMissionEngineRepository();
+  }
+  return cachedSqliteRepo3;
+}
+
+// server/repositories/rankingHomologation/rankingHomologationRepository.pg.ts
+import crypto3 from "node:crypto";
+
+// server/domain/dailyRankingRules.ts
+var DAILY_AWARD_DAYS2 = [
+  {
+    eventDate: "2026-11-24",
+    dayLabel: "Dia 1 \u2014 24/11/2026",
+    shortLabel: "Dia 1 \u2014 24/11 (Ter)",
+    dayStartMs: Date.parse("2026-11-24T00:00:00.000-03:00"),
+    scheduledCloseAtMs: Date.parse("2026-11-24T16:30:00.000-03:00"),
+    scheduledCloseLabel: "24/11/2026 \xE0s 16h30 (Bras\xEDlia)"
+  },
+  {
+    eventDate: "2026-11-25",
+    dayLabel: "Dia 2 \u2014 25/11/2026",
+    shortLabel: "Dia 2 \u2014 25/11 (Qua)",
+    dayStartMs: Date.parse("2026-11-25T00:00:00.000-03:00"),
+    scheduledCloseAtMs: Date.parse("2026-11-25T16:30:00.000-03:00"),
+    scheduledCloseLabel: "25/11/2026 \xE0s 16h30 (Bras\xEDlia)"
+  },
+  {
+    eventDate: "2026-11-26",
+    dayLabel: "Dia 3 \u2014 26/11/2026",
+    shortLabel: "Dia 3 \u2014 26/11 (Qui)",
+    dayStartMs: Date.parse("2026-11-26T00:00:00.000-03:00"),
+    scheduledCloseAtMs: Date.parse("2026-11-26T16:30:00.000-03:00"),
+    scheduledCloseLabel: "26/11/2026 \xE0s 16h30 (Bras\xEDlia)"
+  }
+];
+var ELIGIBLE_DAILY_RANKING_SOURCE_TYPES2 = /* @__PURE__ */ new Set([
+  "Miss\xE3o",
+  "QR Code"
+]);
+var BRASILIA_DATE_FORMATTER2 = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Sao_Paulo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit"
+});
+function formatMsToBrasiliaDate2(ms) {
+  if (!Number.isFinite(ms)) return null;
+  return BRASILIA_DATE_FORMATTER2.format(new Date(ms));
+}
+function parseStoredDateToBrasiliaIso2(raw) {
+  if (!raw) return null;
+  const text = String(raw).trim();
+  if (!text) return null;
+  const brMatch = text.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (brMatch) {
+    const [, dd, mm, yyyy] = brMatch;
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/.test(text)) {
+    const parsedMs = Date.parse(text);
+    return Number.isNaN(parsedMs) ? null : formatMsToBrasiliaDate2(parsedMs);
+  }
+  const isoMatch = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    const [, yyyy, mm, dd] = isoMatch;
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  return null;
+}
+function resolveTransactionTimestampMs2(createdAtMs, createdAtText) {
+  if (createdAtMs !== null && createdAtMs !== void 0 && Number.isFinite(Number(createdAtMs))) {
+    return Number(createdAtMs);
+  }
+  if (!createdAtText) return null;
+  const text = String(createdAtText).trim();
+  const brMatch = text.match(/^(\d{2})\/(\d{2})\/(\d{4})[,\s]+(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (brMatch) {
+    const [, dd, mm, yyyy, hh, min, sec = "00"] = brMatch;
+    const parsed = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${min}:${sec}.000-03:00`);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/.test(text)) {
+    const parsed = Date.parse(text);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  const isoNaive = text.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (isoNaive) {
+    const [, yyyy, mm, dd, hh, min, sec = "00"] = isoNaive;
+    const parsed = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${min}:${sec}.000-03:00`);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+function sortDailyRankingEntries(entries) {
+  const sorted = [...entries].sort((a, b) => {
+    if (b.dailyPoints !== a.dailyPoints) {
+      return b.dailyPoints - a.dailyPoints;
+    }
+    const aMs = a.lastMissionCompletedAtMs ?? Number.MAX_SAFE_INTEGER;
+    const bMs = b.lastMissionCompletedAtMs ?? Number.MAX_SAFE_INTEGER;
+    if (aMs !== bMs) {
+      return aMs - bMs;
+    }
+    return a.participantId.localeCompare(b.participantId);
+  });
+  return sorted.map((entry, idx) => ({
+    ...entry,
+    position: idx + 1
+  }));
+}
+
+// server/repositories/rankingHomologation/rankingHomologationRepository.pg.ts
+var TxAbortWithResult = class extends Error {
+  result;
+  constructor(result) {
+    super("TX_ABORT_WITH_RESULT");
+    this.result = result;
+  }
+};
+function formatNowBr(nowMs) {
+  return new Date(nowMs).toLocaleString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+function mapPgParticipantRow4(row, dynamicRank) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    nickname: String(row.nickname),
+    email: String(row.email),
+    phone: row.phone ? String(row.phone) : null,
+    role: normalizeUserRole(row.role),
+    startupId: row.startup_id ? String(row.startup_id) : null,
+    avatar: String(row.avatar),
+    points: toSafeNumber(row.points, 0),
+    rankingPosition: dynamicRank ?? toSafeNumber(row.ranking_position, 0),
+    completedMissionsCount: toSafeNumber(row.completed_missions_count, 0),
+    visitedStartupsIds: parseJsonField(row.visited_startups_json, []),
+    registeredAt: String(row.registered_at),
+    status: row.status,
+    disqualifiedAt: row.disqualified_at ? String(row.disqualified_at) : null,
+    disqualifiedBy: row.disqualified_by ? String(row.disqualified_by) : null,
+    disqualificationReason: row.disqualification_reason ? String(row.disqualification_reason) : null,
+    privacyPreferences: {
+      showNicknameInPublicRanking: toBool(row.show_nickname_in_public_ranking, true),
+      allowActivityNotifications: toBool(row.allow_activity_notifications, true),
+      shareStartupInterests: toBool(row.share_startup_interests, false)
+    },
+    imagePublicityConsent: toBool(row.image_publicity_consent, false),
+    imagePublicityConsentUpdatedAt: row.image_publicity_consent_updated_at ? String(row.image_publicity_consent_updated_at) : null,
+    imagePublicityConsentVersion: row.image_publicity_consent_version ? String(row.image_publicity_consent_version) : null,
+    privacyNoticeAccepted: toBool(row.privacy_notice_accepted, false),
+    privacyNoticeAcceptedAt: row.privacy_notice_accepted_at ? String(row.privacy_notice_accepted_at) : null,
+    privacyNoticeVersion: row.privacy_notice_version ? String(row.privacy_notice_version) : null
+  };
+}
+function mapPgTransactionRow(row) {
+  return {
+    id: String(row.id),
+    participantId: String(row.participant_id),
+    participantName: String(row.participant_name),
+    sourceType: row.source_type,
+    sourceTitle: String(row.source_title),
+    pointsDelta: toSafeNumber(row.points_delta, 0),
+    previousBalance: toSafeNumber(row.previous_balance, 0),
+    newBalance: toSafeNumber(row.new_balance, 0),
+    createdAt: String(row.created_at)
+  };
+}
+function mapPgHomologationRow(row) {
+  const parsed = parseJsonField(row.evidence_summary_json, {});
+  return {
+    id: String(row.id),
+    scope: String(row.scope),
+    eventDate: row.event_date ? String(row.event_date) : null,
+    participantId: String(row.participant_id),
+    participantName: String(row.participant_name),
+    points: toSafeNumber(row.points, 0),
+    rankingPosition: toSafeNumber(row.ranking_position, 1),
+    evidenceSummary: {
+      total: toSafeNumber(parsed.total, 0),
+      approved: toSafeNumber(parsed.approved, 0),
+      pending: toSafeNumber(parsed.pending, 0),
+      rejected: toSafeNumber(parsed.rejected, 0)
+    },
+    dataFingerprint: String(row.data_fingerprint),
+    homologatedBy: String(row.homologated_by),
+    homologatedAt: String(row.homologated_at),
+    homologatedAtMs: toSafeNumber(row.homologated_at_ms, 0),
+    status: String(row.status),
+    invalidatedReason: row.invalidated_reason ? String(row.invalidated_reason) : null,
+    invalidatedAt: row.invalidated_at ? String(row.invalidated_at) : null
+  };
+}
+async function computeLiveDailyRankingPg(client, dayConfig, currentUserId) {
+  const partRes = await client.query(
+    `SELECT id, name, nickname, avatar, show_nickname_in_public_ranking, status
+     FROM participants
+     WHERE UPPER(role) = 'PARTICIPANT' AND status = 'Ativo'`
+  );
+  const extraRes = await client.query(
+    "SELECT id FROM missions WHERE sequence_order IS NULL"
+  );
+  const txRes = await client.query(
+    `SELECT pt.id, pt.participant_id, pt.source_type, pt.points_delta, pt.created_at, pt.created_at_ms, pt.event_key, pt.mission_id
+     FROM points_transactions pt
+     INNER JOIN participants p ON p.id = pt.participant_id
+     WHERE UPPER(p.role) = 'PARTICIPANT' AND p.status = 'Ativo'`
+  );
+  const pmRes = await client.query(
+    `SELECT pm.participant_id, pm.completed_at_ms
+     FROM participant_missions pm
+     INNER JOIN participants p ON p.id = pm.participant_id
+     WHERE UPPER(p.role) = 'PARTICIPANT'
+       AND p.status = 'Ativo'
+       AND pm.status = 'Conclu\xEDda'
+       AND pm.completed_at_ms IS NOT NULL
+       AND pm.completed_at_ms >= $1
+       AND pm.completed_at_ms < $2
+       AND NOT EXISTS (
+         SELECT 1
+         FROM mission_completions mc
+         WHERE mc.participant_id = pm.participant_id
+           AND mc.mission_id = pm.mission_id
+           AND mc.status = 'Rejeitada'
+           AND mc.reversed_at IS NOT NULL
+       )`,
+    [dayConfig.dayStartMs, dayConfig.scheduledCloseAtMs]
+  );
+  const participantMap = new Map(partRes.rows.map((p) => [p.id, p]));
+  const extraMissionIds = new Set(extraRes.rows.map((m) => m.id));
+  const legacyReversalKeys = /* @__PURE__ */ new Set();
+  const reversedTxIds = /* @__PURE__ */ new Set();
+  for (const tx of txRes.rows) {
+    if (!tx.event_key) continue;
+    if (tx.event_key.startsWith("REVERSAL:")) {
+      legacyReversalKeys.add(tx.event_key);
+    } else if (tx.event_key.startsWith("REVERSAL_SIMULATION:") || tx.event_key.startsWith("REVERSAL_EVIDENCE:")) {
+      const parts = tx.event_key.split(":");
+      if (parts.length >= 3) {
+        reversedTxIds.add(parts.slice(2).join(":"));
+      }
+    }
+  }
+  const dailyPointsByParticipant = /* @__PURE__ */ new Map();
+  const lastCompletedMsByParticipant = /* @__PURE__ */ new Map();
+  const completedCountByParticipant = /* @__PURE__ */ new Map();
+  for (const tx of txRes.rows) {
+    if (!ELIGIBLE_DAILY_RANKING_SOURCE_TYPES2.has(tx.source_type)) continue;
+    const delta = toSafeNumber(tx.points_delta, 0);
+    if (delta <= 0) continue;
+    if (tx.event_key?.startsWith("REVERSAL")) continue;
+    if (reversedTxIds.has(tx.id)) continue;
+    if (tx.event_key && tx.event_key.startsWith("UNLOCK:")) {
+      const suffix = tx.event_key.slice("UNLOCK:".length);
+      if (legacyReversalKeys.has(`REVERSAL:${suffix}`)) continue;
+    }
+    const txMs = resolveTransactionTimestampMs2(tx.created_at_ms, tx.created_at);
+    if (txMs === null) continue;
+    if (txMs < dayConfig.dayStartMs || txMs >= dayConfig.scheduledCloseAtMs) continue;
+    dailyPointsByParticipant.set(
+      tx.participant_id,
+      (dailyPointsByParticipant.get(tx.participant_id) || 0) + delta
+    );
+    if (tx.mission_id && extraMissionIds.has(tx.mission_id) && !tx.event_key?.startsWith("UNLOCK") && !tx.event_key?.startsWith("SPEED_BONUS")) {
+      const prev = lastCompletedMsByParticipant.get(tx.participant_id);
+      if (prev === void 0 || txMs > prev) {
+        lastCompletedMsByParticipant.set(tx.participant_id, txMs);
+      }
+      completedCountByParticipant.set(
+        tx.participant_id,
+        (completedCountByParticipant.get(tx.participant_id) || 0) + 1
+      );
+    }
+  }
+  for (const pm of pmRes.rows) {
+    const compMs = toSafeNumber(pm.completed_at_ms, 0);
+    const prev = lastCompletedMsByParticipant.get(pm.participant_id);
+    if (prev === void 0 || compMs > prev) {
+      lastCompletedMsByParticipant.set(pm.participant_id, compMs);
+    }
+    completedCountByParticipant.set(
+      pm.participant_id,
+      (completedCountByParticipant.get(pm.participant_id) || 0) + 1
+    );
+  }
+  const entries = [];
+  for (const [participantId, dailyPoints] of dailyPointsByParticipant.entries()) {
+    if (dailyPoints <= 0) continue;
+    const p = participantMap.get(participantId);
+    if (!p) continue;
+    const displayName = toBool(p.show_nickname_in_public_ranking, true) ? p.nickname : p.name;
+    entries.push({
+      participantId: p.id,
+      displayName,
+      avatar: p.avatar,
+      dailyPoints,
+      completedMissionsInDay: completedCountByParticipant.get(p.id) || 0,
+      lastMissionCompletedAtMs: lastCompletedMsByParticipant.get(p.id) ?? null,
+      isCurrentUser: currentUserId ? p.id === currentUserId : false
+    });
+  }
+  return sortDailyRankingEntries(entries);
+}
+async function computeHomologationSnapshotPg(client, scope, eventDate) {
+  if (scope === "GERAL") {
+    const rankRes = await client.query(
+      `SELECT id, name, nickname, points, ranking_position, completed_missions_count
+       FROM participants
+       WHERE UPPER(role) = 'PARTICIPANT' AND status = 'Ativo'
+       ORDER BY points DESC, completed_missions_count DESC, id ASC`
+    );
+    const ranking = rankRes.rows.map((row, idx) => ({
+      participantId: row.id,
+      participantName: row.name,
+      points: toSafeNumber(row.points, 0),
+      position: idx + 1
+    }));
+    const leader2 = ranking[0] || null;
+    const leaderEvidences = leader2 ? (await client.query(
+      `SELECT id, mission_id, status, points_awarded, reversed_points
+             FROM mission_completions
+             WHERE participant_id = $1
+             ORDER BY id ASC`,
+      [leader2.participantId]
+    )).rows : [];
+    const evidenceSummary2 = {
+      total: leaderEvidences.length,
+      approved: leaderEvidences.filter((e) => e.status === "Aprovada").length,
+      pending: leaderEvidences.filter((e) => e.status === "Pendente").length,
+      rejected: leaderEvidences.filter((e) => e.status === "Rejeitada").length
+    };
+    const canonicalPayload2 = {
+      scope: "GERAL",
+      eventDate: null,
+      leader: leader2,
+      topThree: ranking.slice(0, 3),
+      leaderEvidences: leaderEvidences.map((e) => ({
+        id: e.id,
+        missionId: e.mission_id,
+        status: e.status,
+        pointsAwarded: toSafeNumber(e.points_awarded, 0),
+        reversedPoints: toSafeNumber(e.reversed_points, 0)
+      }))
+    };
+    const dataFingerprint2 = crypto3.createHash("sha256").update(JSON.stringify(canonicalPayload2)).digest("hex");
+    return {
+      scope: "GERAL",
+      eventDate: null,
+      leader: leader2,
+      evidenceSummary: evidenceSummary2,
+      dataFingerprint: dataFingerprint2
+    };
+  }
+  const dayConfig = DAILY_AWARD_DAYS2.find((d) => d.eventDate === eventDate);
+  if (!dayConfig) {
+    return {
+      scope: "DIARIO",
+      eventDate,
+      leader: null,
+      evidenceSummary: { total: 0, approved: 0, pending: 0, rejected: 0 },
+      dataFingerprint: crypto3.createHash("sha256").update(JSON.stringify({ scope: "DIARIO", eventDate, leader: null })).digest("hex")
+    };
+  }
+  const liveDayRanking = await computeLiveDailyRankingPg(client, dayConfig);
+  const topEntry = liveDayRanking[0] || null;
+  let leader = null;
+  if (topEntry) {
+    const pRes = await client.query(
+      "SELECT name FROM participants WHERE id = $1 LIMIT 1",
+      [topEntry.participantId]
+    );
+    leader = {
+      participantId: topEntry.participantId,
+      participantName: pRes.rows[0]?.name || topEntry.displayName,
+      points: topEntry.dailyPoints,
+      position: topEntry.position,
+      lastMissionCompletedAtMs: topEntry.lastMissionCompletedAtMs
+    };
+  }
+  const dayMissionIds = leader ? (await client.query(
+    `SELECT DISTINCT mission_id
+           FROM points_transactions
+           WHERE participant_id = $1
+             AND mission_id IS NOT NULL
+             AND created_at_ms IS NOT NULL
+             AND created_at_ms >= $2
+             AND created_at_ms < $3`,
+    [leader.participantId, dayConfig.dayStartMs, dayConfig.scheduledCloseAtMs]
+  )).rows.map((r) => r.mission_id) : [];
+  const leaderDayEvidences = leader && dayMissionIds.length > 0 ? (await client.query(
+    `SELECT id, mission_id, status, points_awarded, reversed_points
+             FROM mission_completions
+             WHERE participant_id = $1
+               AND mission_id = ANY($2::text[])
+             ORDER BY id ASC`,
+    [leader.participantId, dayMissionIds]
+  )).rows : [];
+  const evidenceSummary = {
+    total: leaderDayEvidences.length,
+    approved: leaderDayEvidences.filter((e) => e.status === "Aprovada").length,
+    pending: leaderDayEvidences.filter((e) => e.status === "Pendente").length,
+    rejected: leaderDayEvidences.filter((e) => e.status === "Rejeitada").length
+  };
+  const canonicalPayload = {
+    scope: "DIARIO",
+    eventDate: dayConfig.eventDate,
+    leader,
+    topThree: liveDayRanking.slice(0, 3).map((e) => ({
+      participantId: e.participantId,
+      dailyPoints: e.dailyPoints,
+      position: e.position,
+      lastMissionCompletedAtMs: e.lastMissionCompletedAtMs
+    })),
+    leaderEvidences: leaderDayEvidences.map((e) => ({
+      id: e.id,
+      missionId: e.mission_id,
+      status: e.status,
+      pointsAwarded: toSafeNumber(e.points_awarded, 0),
+      reversedPoints: toSafeNumber(e.reversed_points, 0)
+    }))
+  };
+  const dataFingerprint = crypto3.createHash("sha256").update(JSON.stringify(canonicalPayload)).digest("hex");
+  return {
+    scope: "DIARIO",
+    eventDate: dayConfig.eventDate,
+    leader,
+    evidenceSummary,
+    dataFingerprint
+  };
+}
+async function revalidateActiveHomologationsPg(client, triggerReason, nowMs = Date.now()) {
+  const activeRes = await client.query(
+    `SELECT * FROM winner_homologations
+     WHERE status = 'Homologado'
+     ORDER BY scope ASC, COALESCE(event_date, 'ALL') ASC, id ASC`
+  );
+  if (activeRes.rows.length === 0) return 0;
+  let invalidatedCount = 0;
+  const nowIso = new Date(nowMs).toISOString();
+  for (const row of activeRes.rows) {
+    const scope = String(row.scope);
+    const eventDate = row.event_date ? String(row.event_date) : null;
+    const lockKey = `HOMOLOGATION:${scope}:${eventDate || "ALL"}`;
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [lockKey]);
+    const savedFingerprint = String(row.data_fingerprint || "");
+    const currentSnapshot = await computeHomologationSnapshotPg(client, scope, eventDate);
+    if (currentSnapshot.dataFingerprint !== savedFingerprint) {
+      const upd = await client.query(
+        `UPDATE winner_homologations
+         SET status = 'Invalidado',
+             invalidated_reason = $1,
+             invalidated_at = $2
+         WHERE id = $3 AND status = 'Homologado'`,
+        [triggerReason, nowIso, String(row.id)]
+      );
+      if ((upd.rowCount || 0) > 0) {
+        invalidatedCount += 1;
+      }
+    }
+  }
+  return invalidatedCount;
+}
+function createPgRankingHomologationRepository(pool, options = {}) {
+  const schemaName = options.schemaName;
+  if (schemaName && !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schemaName)) {
+    throw new Error(`Nome de schema PostgreSQL inv\xE1lido: "${schemaName}"`);
+  }
+  const missionEngineRepo = createPgMissionEngineRepository(pool, { schemaName });
+  async function runTx(fn) {
+    return withPgTransaction(pool, async (client) => {
+      if (schemaName) {
+        await client.query(`SET LOCAL search_path TO "${schemaName}"`);
+      }
+      return fn(client);
+    });
+  }
+  async function runRead(fn) {
+    if (!schemaName) {
+      return fn(pool);
+    }
+    return runTx(fn);
+  }
+  async function getPublicRankingPg(client, currentUserId) {
+    const res = await client.query(
+      `SELECT
+         id,
+         name,
+         nickname,
+         avatar,
+         points,
+         completed_missions_count,
+         show_nickname_in_public_ranking,
+         ROW_NUMBER() OVER (
+           ORDER BY points DESC, completed_missions_count DESC, registered_at ASC
+         ) AS position
+       FROM participants
+       WHERE status = 'Ativo' AND UPPER(role) = 'PARTICIPANT'
+       ORDER BY position ASC`
+    );
+    return res.rows.map((row) => {
+      const id = String(row.id);
+      const showNick = toBool(row.show_nickname_in_public_ranking, true);
+      return {
+        position: toSafeNumber(row.position, 1),
+        participantId: id,
+        displayName: showNick ? String(row.nickname) : String(row.name),
+        avatar: String(row.avatar),
+        points: toSafeNumber(row.points, 0),
+        completedMissionsCount: toSafeNumber(row.completed_missions_count, 0),
+        isCurrentUser: Boolean(currentUserId && id === currentUserId)
+      };
+    });
+  }
+  async function listTransactionsPg(client) {
+    const res = await client.query(
+      "SELECT * FROM points_transactions ORDER BY created_at_ms DESC NULLS LAST, id DESC"
+    );
+    return res.rows.map(mapPgTransactionRow);
+  }
+  async function ensureDailyClosureSeedRowsPg(client) {
+    for (const day of DAILY_AWARD_DAYS2) {
+      await client.query(
+        `INSERT INTO daily_ranking_closures (
+           event_date, event_id, day_label, status, scheduled_close_at_ms, snapshot_json
+         ) VALUES ($1, 'default', $2, 'Aberto', $3, '[]'::jsonb)
+         ON CONFLICT DO NOTHING`,
+        [day.eventDate, day.dayLabel, day.scheduledCloseAtMs]
+      );
+    }
+  }
+  async function calculateReservedPointsInClient(client, participantId, currentPoints) {
+    const missionsRes = await client.query(
+      `SELECT id, sequence_order, title, unlock_points, completion_points, max_speed_bonus
+       FROM missions
+       WHERE active = TRUE AND sequence_order IS NOT NULL
+       ORDER BY sequence_order ASC`
+    );
+    const pmRes = await client.query(
+      `SELECT mission_id, status, unlock_points_awarded, completion_points_awarded, speed_bonus_awarded
+       FROM participant_missions
+       WHERE participant_id = $1`,
+      [participantId]
+    );
+    const pmByMission = new Map(pmRes.rows.map((r) => [r.mission_id, r]));
+    const txRes = await client.query(
+      `SELECT event_key
+       FROM points_transactions
+       WHERE participant_id = $1 AND event_key IS NOT NULL`,
+      [participantId]
+    );
+    const txEventKeys = new Set(txRes.rows.map((r) => String(r.event_key || "")));
+    let totalReservedPoints = 0;
+    const missionBreakdown = [];
+    for (const m of missionsRes.rows) {
+      const pm = pmByMission.get(m.id);
+      const status = pm ? String(pm.status) : "Bloqueada";
+      const maxUnlock = toSafeNumber(m.unlock_points, 0);
+      const maxCompletion = toSafeNumber(m.completion_points, 0);
+      const maxSpeed = toSafeNumber(m.max_speed_bonus, 0);
+      const isCompleted = status === "Conclu\xEDda" || txEventKeys.has(`COMPLETE:${participantId}:${m.id}`);
+      const remainingUnlock = isCompleted ? 0 : Math.max(0, maxUnlock - toSafeNumber(pm?.unlock_points_awarded, 0));
+      const remainingCompletion = isCompleted ? 0 : Math.max(0, maxCompletion - toSafeNumber(pm?.completion_points_awarded, 0));
+      const remainingSpeedBonus = isCompleted ? 0 : Math.max(0, maxSpeed - toSafeNumber(pm?.speed_bonus_awarded, 0));
+      const totalMissionReserved = remainingUnlock + remainingCompletion + remainingSpeedBonus;
+      totalReservedPoints += totalMissionReserved;
+      missionBreakdown.push({
+        missionId: m.id,
+        sequenceOrder: toSafeNumber(m.sequence_order, 0),
+        title: m.title,
+        status,
+        remainingUnlock,
+        remainingCompletion,
+        remainingSpeedBonus,
+        totalMissionReserved
+      });
+    }
+    const freeMargin = Math.max(0, TOTAL_CIRCUIT_POINTS - currentPoints - totalReservedPoints);
+    return {
+      participantId,
+      currentPoints,
+      maxPoints: TOTAL_CIRCUIT_POINTS,
+      totalReservedPoints,
+      freeMargin,
+      missionBreakdown
+    };
+  }
+  async function ensureDailyRankingsClosedUpToImpl(nowMs = Date.now()) {
+    const closedDates = [];
+    const daysDue = DAILY_AWARD_DAYS2.filter((day) => nowMs >= day.scheduledCloseAtMs);
+    if (daysDue.length === 0) {
+      return { closedDates };
+    }
+    const statusMap = await runRead(async (client) => {
+      const res = await client.query(
+        "SELECT event_date, status FROM daily_ranking_closures"
+      );
+      return new Map(res.rows.map((r) => [r.event_date, r.status]));
+    });
+    for (const day of daysDue) {
+      if (statusMap.get(day.eventDate) === "Encerrado") {
+        continue;
+      }
+      const closed = await runTx(async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('DAILY_CLOSE:' || $1))", [
+          day.eventDate
+        ]);
+        await ensureDailyClosureSeedRowsPg(client);
+        const existingRes = await client.query(
+          "SELECT status FROM daily_ranking_closures WHERE event_date = $1 FOR UPDATE",
+          [day.eventDate]
+        );
+        if (existingRes.rows[0]?.status === "Encerrado") {
+          return false;
+        }
+        const finalRanking = (await computeLiveDailyRankingPg(client, day)).map((entry) => ({
+          position: entry.position,
+          participantId: entry.participantId,
+          displayName: entry.displayName,
+          avatar: entry.avatar,
+          dailyPoints: entry.dailyPoints,
+          completedMissionsInDay: entry.completedMissionsInDay,
+          lastMissionCompletedAtMs: entry.lastMissionCompletedAtMs
+        }));
+        const winner = finalRanking[0] || null;
+        const upd = await client.query(
+          `UPDATE daily_ranking_closures
+           SET status = 'Encerrado',
+               closed_at_ms = $1,
+               winner_participant_id = $2,
+               winner_display_name = $3,
+               winner_avatar = $4,
+               winner_daily_points = $5,
+               winner_last_mission_completed_at_ms = $6,
+               snapshot_json = $7::jsonb
+           WHERE event_date = $8 AND status != 'Encerrado'`,
+          [
+            nowMs,
+            winner ? winner.participantId : null,
+            winner ? winner.displayName : null,
+            winner ? winner.avatar : null,
+            winner ? winner.dailyPoints : 0,
+            winner ? winner.lastMissionCompletedAtMs : null,
+            JSON.stringify(finalRanking),
+            day.eventDate
+          ]
+        );
+        return (upd.rowCount || 0) > 0;
+      });
+      if (closed) {
+        closedDates.push(day.eventDate);
+      }
+    }
+    return { closedDates };
+  }
+  async function getDailyRankingsImpl(options2) {
+    const nowMs = options2?.nowMs ?? Date.now();
+    const currentUserId = options2?.currentUserId;
+    await ensureDailyRankingsClosedUpToImpl(nowMs);
+    return runRead(async (client) => {
+      const closureRes = await client.query("SELECT * FROM daily_ranking_closures ORDER BY event_date ASC");
+      const closureByDate = new Map(closureRes.rows.map((r) => [r.event_date, r]));
+      const summaries = [];
+      for (const day of DAILY_AWARD_DAYS2) {
+        const row = closureByDate.get(day.eventDate);
+        const isClosed = row?.status === "Encerrado";
+        if (isClosed && row) {
+          const parsedSnapshot = parseJsonField(row.snapshot_json, []).map(
+            (entry) => ({
+              ...entry,
+              isCurrentUser: currentUserId ? entry.participantId === currentUserId : false
+            })
+          );
+          summaries.push({
+            eventDate: day.eventDate,
+            dayLabel: day.dayLabel,
+            status: "Encerrado",
+            scheduledCloseAtMs: day.scheduledCloseAtMs,
+            scheduledCloseLabel: day.scheduledCloseLabel,
+            closedAtMs: row.closed_at_ms !== null && row.closed_at_ms !== void 0 ? toSafeNumber(row.closed_at_ms, 0) : null,
+            winner: row.winner_participant_id ? {
+              participantId: row.winner_participant_id,
+              displayName: row.winner_display_name || "Participante",
+              avatar: row.winner_avatar || "PS",
+              dailyPoints: toSafeNumber(row.winner_daily_points, 0),
+              lastMissionCompletedAtMs: row.winner_last_mission_completed_at_ms !== null && row.winner_last_mission_completed_at_ms !== void 0 ? toSafeNumber(row.winner_last_mission_completed_at_ms, 0) : null
+            } : null,
+            ranking: parsedSnapshot
+          });
+          continue;
+        }
+        const liveRanking = await computeLiveDailyRankingPg(client, day, currentUserId);
+        summaries.push({
+          eventDate: day.eventDate,
+          dayLabel: day.dayLabel,
+          status: "Aberto",
+          scheduledCloseAtMs: day.scheduledCloseAtMs,
+          scheduledCloseLabel: day.scheduledCloseLabel,
+          closedAtMs: null,
+          winner: null,
+          ranking: liveRanking
+        });
+      }
+      return summaries;
+    });
+  }
+  return {
+    driver: "postgres",
+    async getPublicRanking(currentUserId) {
+      return runRead((client) => getPublicRankingPg(client, currentUserId));
+    },
+    async listTransactions() {
+      return runRead((client) => listTransactionsPg(client));
+    },
+    async getParticipantReservation(participantId) {
+      const exists = await runRead(async (client) => {
+        const res = await client.query(
+          "SELECT id FROM participants WHERE id = $1 LIMIT 1",
+          [participantId]
+        );
+        return Boolean(res.rows[0]);
+      });
+      if (!exists) {
+        return { ok: false, httpStatus: 404, error: "Participante n\xE3o encontrado." };
+      }
+      await missionEngineRepo.ensureParticipantFirstMissionUnlocked(participantId);
+      const reservation = await missionEngineRepo.calculateParticipantReservedPoints(participantId);
+      return { ok: true, httpStatus: 200, data: reservation };
+    },
+    async adjustParticipantPoints(input) {
+      const numericDelta = Math.trunc(Number(input.pointsDelta) || 0);
+      if (numericDelta === 0) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Informe um delta de pontua\xE7\xE3o diferente de zero."
+        };
+      }
+      const nowMs = input.nowMs ?? Date.now();
+      const nowStr = formatNowBr(nowMs);
+      if (numericDelta > 0) {
+        await missionEngineRepo.ensureParticipantFirstMissionUnlocked(input.participantId);
+      }
+      try {
+        const data = await runTx(async (client) => {
+          const partRes = await client.query(
+            "SELECT * FROM participants WHERE id = $1 FOR UPDATE",
+            [input.participantId]
+          );
+          const targetRow = partRes.rows[0];
+          if (!targetRow) {
+            throw new TxAbortWithResult({
+              ok: false,
+              httpStatus: 404,
+              error: "Participante n\xE3o encontrado."
+            });
+          }
+          const currentPoints = toSafeNumber(targetRow.points, 0);
+          if (numericDelta > 0) {
+            const reservation2 = await calculateReservedPointsInClient(
+              client,
+              input.participantId,
+              currentPoints
+            );
+            if (currentPoints >= TOTAL_CIRCUIT_POINTS) {
+              throw new TxAbortWithResult({
+                ok: false,
+                httpStatus: 400,
+                code: "MAX_POINTS_LIMIT_REACHED",
+                error: `Limite global atingido: o participante j\xE1 possui ${TOTAL_CIRCUIT_POINTS} pontos (pontua\xE7\xE3o m\xE1xima permitida).`,
+                extra: {
+                  currentPoints,
+                  maxPoints: TOTAL_CIRCUIT_POINTS,
+                  reservation: reservation2
+                }
+              });
+            }
+            if (numericDelta > reservation2.freeMargin) {
+              throw new TxAbortWithResult({
+                ok: false,
+                httpStatus: 400,
+                code: "POINTS_RESERVED_FOR_MISSIONS",
+                error: `Ajuste administrativo positivo bloqueado: existem ${reservation2.totalReservedPoints} pontos reservados para as miss\xF5es e b\xF4nus de velocidade planejados. Saldo livre dispon\xEDvel para ajustes: ${reservation2.freeMargin} ponto(s) (m\xE1ximo permitido: +${reservation2.freeMargin}).`,
+                extra: {
+                  currentPoints,
+                  totalReservedPoints: reservation2.totalReservedPoints,
+                  freeMargin: reservation2.freeMargin,
+                  requestedDelta: numericDelta,
+                  maxPoints: TOTAL_CIRCUIT_POINTS,
+                  reservation: reservation2
+                }
+              });
+            }
+          }
+          if (numericDelta < 0 && currentPoints <= 0) {
+            throw new TxAbortWithResult({
+              ok: false,
+              httpStatus: 400,
+              code: "MIN_POINTS_LIMIT_REACHED",
+              error: "O participante j\xE1 possui 0 pontos. Ajustes negativos n\xE3o podem reduzir o saldo abaixo de zero."
+            });
+          }
+          const clampedNewPoints = Math.min(
+            TOTAL_CIRCUIT_POINTS,
+            Math.max(0, currentPoints + numericDelta)
+          );
+          const effectiveDelta = clampedNewPoints - currentPoints;
+          await client.query("UPDATE participants SET points = $1 WHERE id = $2", [
+            clampedNewPoints,
+            input.participantId
+          ]);
+          const txId = `tx-adj-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+          await client.query(
+            `INSERT INTO points_transactions (
+               id, event_id, participant_id, participant_name, source_type, source_title,
+               points_delta, previous_balance, new_balance, created_at, created_at_ms
+             ) VALUES ($1, 'default', $2, $3, 'Ajuste Administrativo', $4, $5, $6, $7, $8, $9)`,
+            [
+              txId,
+              input.participantId,
+              String(targetRow.name),
+              input.reason || "Ajuste manual de auditoria",
+              effectiveDelta,
+              currentPoints,
+              clampedNewPoints,
+              nowStr,
+              nowMs
+            ]
+          );
+          await revalidateActiveHomologationsPg(
+            client,
+            "Ajuste administrativo manual de pontua\xE7\xE3o",
+            nowMs
+          );
+          const publicRanking = await getPublicRankingPg(client);
+          const transactions = await listTransactionsPg(client);
+          const reservation = await calculateReservedPointsInClient(
+            client,
+            input.participantId,
+            clampedNewPoints
+          );
+          return { publicRanking, transactions, reservation };
+        });
+        return { ok: true, httpStatus: 200, data };
+      } catch (err) {
+        if (err instanceof TxAbortWithResult) {
+          return err.result;
+        }
+        throw err;
+      }
+    },
+    ensureDailyRankingsClosedUpTo: ensureDailyRankingsClosedUpToImpl,
+    getDailyRankings: getDailyRankingsImpl,
+    async disqualifyParticipant(input) {
+      const normalizedReason = typeof input.reason === "string" ? input.reason.trim().slice(0, 500) : "";
+      if (normalizedReason.length < 5) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "DISQUALIFICATION_REASON_REQUIRED",
+          error: "Informe uma justificativa administrativa obrigat\xF3ria (m\xEDnimo de 5 caracteres) para desclassifica\xE7\xE3o."
+        };
+      }
+      if (input.confirmed !== true) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "DISQUALIFICATION_CONFIRMATION_REQUIRED",
+          error: "A desclassifica\xE7\xE3o exige confirma\xE7\xE3o administrativa expl\xEDcita."
+        };
+      }
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      try {
+        const resultData = await runTx(async (client) => {
+          const partRes = await client.query(
+            "SELECT * FROM participants WHERE id = $1 AND UPPER(role) = 'PARTICIPANT' FOR UPDATE",
+            [input.participantId]
+          );
+          const targetRow = partRes.rows[0];
+          if (!targetRow) {
+            throw new TxAbortWithResult({
+              ok: false,
+              httpStatus: 404,
+              error: "Participante n\xE3o encontrado."
+            });
+          }
+          if (String(targetRow.status) === "Desclassificado") {
+            throw new TxAbortWithResult({
+              ok: false,
+              httpStatus: 409,
+              code: "ALREADY_DISQUALIFIED",
+              error: "Este participante j\xE1 est\xE1 desclassificado."
+            });
+          }
+          const updRes = await client.query(
+            `UPDATE participants
+             SET status = 'Desclassificado',
+                 disqualified_at = $1,
+                 disqualified_by = $2,
+                 disqualification_reason = $3
+             WHERE id = $4 AND UPPER(role) = 'PARTICIPANT'
+             RETURNING *`,
+            [nowIso, input.adminActor, normalizedReason, input.participantId]
+          );
+          await revalidateActiveHomologationsPg(
+            client,
+            `Desclassifica\xE7\xE3o administrativa de ${String(targetRow.name)}`,
+            nowMs
+          );
+          const publicRanking = await getPublicRankingPg(client);
+          return {
+            participant: mapPgParticipantRow4(updRes.rows[0]),
+            publicRanking
+          };
+        });
+        const dailyRankings = await getDailyRankingsImpl({ nowMs });
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            ok: true,
+            participant: resultData.participant,
+            publicRanking: resultData.publicRanking,
+            dailyRankings
+          }
+        };
+      } catch (err) {
+        if (err instanceof TxAbortWithResult) {
+          return err.result;
+        }
+        throw err;
+      }
+    },
+    async listHomologationsWithSnapshots() {
+      return runRead(async (client) => {
+        const res = await client.query(
+          "SELECT * FROM winner_homologations ORDER BY homologated_at_ms DESC"
+        );
+        const homologations = res.rows.map(mapPgHomologationRow);
+        const generalSnapshot = await computeHomologationSnapshotPg(client, "GERAL", null);
+        const dailySnapshots = [];
+        for (const day of DAILY_AWARD_DAYS2) {
+          const snap = await computeHomologationSnapshotPg(client, "DIARIO", day.eventDate);
+          dailySnapshots.push({
+            ...snap,
+            eventDate: day.eventDate,
+            dayLabel: day.dayLabel
+          });
+        }
+        return {
+          homologations,
+          snapshots: {
+            general: generalSnapshot,
+            daily: dailySnapshots
+          }
+        };
+      });
+    },
+    async createHomologation(input) {
+      if (input.scope !== "GERAL" && input.scope !== "DIARIO") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_HOMOLOGATION_SCOPE",
+          error: 'Escopo inv\xE1lido. Utilize "GERAL" ou "DIARIO".'
+        };
+      }
+      const normalizedEventDate = input.scope === "DIARIO" && typeof input.eventDate === "string" ? input.eventDate.trim() : null;
+      if (input.scope === "DIARIO" && !DAILY_AWARD_DAYS2.some((d) => d.eventDate === normalizedEventDate)) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_EVENT_DATE",
+          error: "Data do ranking di\xE1rio inv\xE1lida ou n\xE3o cadastrada no evento."
+        };
+      }
+      if (input.conferenceCompleted !== true) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "CONFERENCE_CONFIRMATION_REQUIRED",
+          error: "\xC9 obrigat\xF3rio confirmar que a confer\xEAncia das evid\xEAncias foi conclu\xEDda antes de homologar."
+        };
+      }
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const newId = `hom-${input.scope.toLowerCase()}-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const lockKey = `HOMOLOGATION:${input.scope}:${normalizedEventDate || "ALL"}`;
+      try {
+        const data = await runTx(async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [lockKey]);
+          const snapshot = await computeHomologationSnapshotPg(
+            client,
+            input.scope,
+            normalizedEventDate
+          );
+          if (!snapshot.leader) {
+            throw new TxAbortWithResult({
+              ok: false,
+              httpStatus: 400,
+              code: "NO_ELIGIBLE_LEADER",
+              error: "N\xE3o h\xE1 participante eleg\xEDvel em 1\xBA lugar para homologa\xE7\xE3o neste ranking."
+            });
+          }
+          if (input.participantId && input.participantId !== snapshot.leader.participantId) {
+            throw new TxAbortWithResult({
+              ok: false,
+              httpStatus: 409,
+              code: "LEADER_CHANGED",
+              error: "A classifica\xE7\xE3o mudou durante a confer\xEAncia: o participante informado n\xE3o \xE9 mais o atual 1\xBA colocado eleg\xEDvel. Atualize e confira o novo l\xEDder.",
+              extra: { currentLeader: snapshot.leader }
+            });
+          }
+          if (input.scope === "GERAL") {
+            await client.query(
+              `UPDATE winner_homologations
+               SET status = 'Invalidado',
+                   invalidated_reason = COALESCE(invalidated_reason, 'Substitu\xEDda por nova homologa\xE7\xE3o administrativa'),
+                   invalidated_at = COALESCE(invalidated_at, $1)
+               WHERE scope = 'GERAL' AND status = 'Homologado'`,
+              [nowIso]
+            );
+          } else {
+            await client.query(
+              `UPDATE winner_homologations
+               SET status = 'Invalidado',
+                   invalidated_reason = COALESCE(invalidated_reason, 'Substitu\xEDda por nova homologa\xE7\xE3o administrativa'),
+                   invalidated_at = COALESCE(invalidated_at, $1)
+               WHERE scope = 'DIARIO' AND event_date = $2 AND status = 'Homologado'`,
+              [nowIso, normalizedEventDate]
+            );
+          }
+          const insertedRes = await client.query(
+            `INSERT INTO winner_homologations (
+               id, event_id, scope, event_date, participant_id, participant_name, points, ranking_position,
+               evidence_summary_json, data_fingerprint, homologated_by, homologated_at, homologated_at_ms, status
+             ) VALUES (
+               $1, 'default', $2, $3, $4, $5, $6, $7,
+               $8::jsonb, $9, $10, $11, $12, 'Homologado'
+             ) RETURNING *`,
+            [
+              newId,
+              input.scope,
+              normalizedEventDate,
+              snapshot.leader.participantId,
+              snapshot.leader.participantName,
+              snapshot.leader.points,
+              snapshot.leader.position,
+              JSON.stringify(snapshot.evidenceSummary),
+              snapshot.dataFingerprint,
+              input.adminActor,
+              nowIso,
+              nowMs
+            ]
+          );
+          const allRes = await client.query(
+            "SELECT * FROM winner_homologations ORDER BY homologated_at_ms DESC"
+          );
+          return {
+            ok: true,
+            homologation: mapPgHomologationRow(insertedRes.rows[0]),
+            homologations: allRes.rows.map(mapPgHomologationRow)
+          };
+        });
+        return { ok: true, httpStatus: 201, data };
+      } catch (err) {
+        if (err instanceof TxAbortWithResult) {
+          return err.result;
+        }
+        throw err;
+      }
+    },
+    async revalidateActiveHomologations(triggerReason) {
+      return runTx((client) => revalidateActiveHomologationsPg(client, triggerReason));
+    },
+    async getAdminMetrics(nowMs = Date.now()) {
+      return runRead(async (client) => {
+        const partRes = await client.query(
+          "SELECT * FROM participants WHERE UPPER(role) = 'PARTICIPANT'"
+        );
+        const qrSumRes = await client.query(
+          "SELECT COALESCE(SUM(scans_count), 0) AS total FROM qr_codes"
+        );
+        const stCountRes = await client.query(
+          "SELECT COUNT(*) AS total FROM startups"
+        );
+        const missionsRes = await client.query("SELECT id, title, startup_id, startup_name, track_id, category, points, active FROM missions");
+        const pmRes = await client.query(
+          `SELECT pm.participant_id, pm.mission_id, pm.status, pm.started_at_ms, pm.completed_at_ms,
+                  pm.elapsed_seconds, pm.speed_bonus_awarded, pm.total_points_awarded, pm.target_end_at_ms
+           FROM participant_missions pm
+           INNER JOIN participants p ON p.id = pm.participant_id
+           WHERE UPPER(p.role) = 'PARTICIPANT'`
+        );
+        const qrScanRes = await client.query(
+          `SELECT qs.participant_id, qs.scanned_at, q.startup_id
+           FROM qr_scans qs
+           INNER JOIN participants p ON p.id = qs.participant_id
+           LEFT JOIN qr_codes q ON q.id = qs.qr_code_id
+           WHERE UPPER(p.role) = 'PARTICIPANT'`
+        );
+        const compRes = await client.query(
+          `SELECT mc.participant_id, mc.startup_id, mc.submitted_at
+           FROM mission_completions mc
+           INNER JOIN participants p ON p.id = mc.participant_id
+           WHERE UPPER(p.role) = 'PARTICIPANT'`
+        );
+        const txRes = await client.query(
+          `SELECT pt.id, pt.participant_id, pt.source_type, pt.points_delta, pt.created_at, pt.event_key, pt.mission_id
+           FROM points_transactions pt
+           INNER JOIN participants p ON p.id = pt.participant_id
+           WHERE UPPER(p.role) = 'PARTICIPANT'`
+        );
+        const activeStartupsRes = await client.query(
+          "SELECT id, name FROM startups WHERE active = TRUE ORDER BY id ASC"
+        );
+        const allParticipants = partRes.rows.map((r) => mapPgParticipantRow4(r));
+        const participantIdSet = new Set(allParticipants.map((p) => p.id));
+        const totalParticipants = allParticipants.length;
+        const completedMissions = allParticipants.reduce(
+          (acc, p) => acc + Number(p.completedMissionsCount || 0),
+          0
+        );
+        const totalPointsDistributed = allParticipants.reduce(
+          (acc, p) => acc + Number(p.points || 0),
+          0
+        );
+        const qrCodesScanned = toSafeNumber(qrSumRes.rows[0]?.total, 0);
+        const registeredStartups = toSafeNumber(stCountRes.rows[0]?.total, 0);
+        const legacyReversalKeys = /* @__PURE__ */ new Set();
+        const simulationReversedTxIds = /* @__PURE__ */ new Set();
+        for (const tx of txRes.rows) {
+          if (!tx.event_key) continue;
+          if (tx.event_key.startsWith("REVERSAL:")) {
+            legacyReversalKeys.add(tx.event_key);
+          } else if (tx.event_key.startsWith("REVERSAL_SIMULATION:")) {
+            const parts = tx.event_key.split(":");
+            if (parts.length >= 3) {
+              simulationReversedTxIds.add(parts.slice(2).join(":"));
+            }
+          }
+        }
+        const isEffectivePositiveCredit = (tx) => {
+          if (toSafeNumber(tx.points_delta, 0) <= 0) return false;
+          if (tx.event_key?.startsWith("REVERSAL")) return false;
+          if (simulationReversedTxIds.has(tx.id)) return false;
+          if (tx.event_key && tx.event_key.startsWith("UNLOCK:")) {
+            const suffix = tx.event_key.slice("UNLOCK:".length);
+            if (legacyReversalKeys.has(`REVERSAL:${suffix}`)) return false;
+          }
+          return true;
+        };
+        const isMissionExpired = (pm) => {
+          if (pm.status === "Bloqueada") return false;
+          if (pm.target_end_at_ms === null || pm.target_end_at_ms === void 0) return false;
+          const targetEnd = toSafeNumber(pm.target_end_at_ms, 0);
+          if (pm.completed_at_ms !== null && pm.completed_at_ms !== void 0) {
+            return toSafeNumber(pm.completed_at_ms, 0) > targetEnd;
+          }
+          return pm.status !== "Conclu\xEDda" && nowMs > targetEnd;
+        };
+        const activeParticipantIds = /* @__PURE__ */ new Set();
+        for (const p of allParticipants) {
+          if (Number(p.points || 0) > 0 || Number(p.completedMissionsCount || 0) > 0) {
+            activeParticipantIds.add(p.id);
+          }
+        }
+        for (const pm of pmRes.rows) {
+          if (pm.started_at_ms !== null || pm.status === "Conclu\xEDda") {
+            activeParticipantIds.add(pm.participant_id);
+          }
+        }
+        for (const scan of qrScanRes.rows) {
+          if (participantIdSet.has(scan.participant_id)) {
+            activeParticipantIds.add(scan.participant_id);
+          }
+        }
+        for (const comp of compRes.rows) {
+          if (participantIdSet.has(comp.participant_id)) {
+            activeParticipantIds.add(comp.participant_id);
+          }
+        }
+        const activeParticipants = activeParticipantIds.size;
+        const inactiveParticipants = Math.max(0, totalParticipants - activeParticipants);
+        const participationRate = totalParticipants > 0 ? Number((activeParticipants / totalParticipants * 100).toFixed(1)) : 0;
+        let startedMissions = 0;
+        let completedOfficialMissions = 0;
+        let expiredMissions = 0;
+        let elapsedSum = 0;
+        let elapsedCount = 0;
+        let totalSpeedBonusAwarded = 0;
+        for (const pm of pmRes.rows) {
+          if (pm.started_at_ms !== null) startedMissions += 1;
+          if (pm.status === "Conclu\xEDda") {
+            completedOfficialMissions += 1;
+            const elapsed = toSafeNumber(pm.elapsed_seconds, 0);
+            if (pm.elapsed_seconds !== null && elapsed > 0) {
+              elapsedSum += elapsed;
+              elapsedCount += 1;
+            }
+          }
+          if (isMissionExpired(pm)) expiredMissions += 1;
+          totalSpeedBonusAwarded += toSafeNumber(pm.speed_bonus_awarded, 0);
+        }
+        const missionCompletionRate = startedMissions > 0 ? Number((completedOfficialMissions / startedMissions * 100).toFixed(1)) : 0;
+        const averageCompletionSeconds = elapsedCount > 0 ? Math.round(elapsedSum / elapsedCount) : null;
+        const participationByStartup = activeStartupsRes.rows.map((st) => {
+          const startupMissionIds = new Set(
+            missionsRes.rows.filter((m) => m.startup_id === st.id && m.track_id !== "bonus").map((m) => m.id)
+          );
+          const startupParticipants = /* @__PURE__ */ new Set();
+          for (const p of allParticipants) {
+            if (p.visitedStartupsIds.includes(st.id)) {
+              startupParticipants.add(p.id);
+            }
+          }
+          let stStarted = 0;
+          let stCompleted = 0;
+          let stPending = 0;
+          for (const pm of pmRes.rows) {
+            if (!startupMissionIds.has(pm.mission_id)) continue;
+            if (pm.started_at_ms !== null || pm.status === "Conclu\xEDda") {
+              startupParticipants.add(pm.participant_id);
+            }
+            if (pm.started_at_ms !== null) stStarted += 1;
+            if (pm.status === "Conclu\xEDda") stCompleted += 1;
+            else if (pm.status === "Em andamento" || pm.status === "Aguardando valida\xE7\xE3o") {
+              stPending += 1;
+            }
+          }
+          for (const scan of qrScanRes.rows) {
+            if (scan.startup_id === st.id) startupParticipants.add(scan.participant_id);
+          }
+          for (const comp of compRes.rows) {
+            if (comp.startup_id === st.id) startupParticipants.add(comp.participant_id);
+          }
+          let stPointsIssued = 0;
+          for (const tx of txRes.rows) {
+            if (!tx.mission_id || !startupMissionIds.has(tx.mission_id)) continue;
+            if (isEffectivePositiveCredit(tx)) {
+              stPointsIssued += toSafeNumber(tx.points_delta, 0);
+            }
+          }
+          const stCompletionRate = stStarted > 0 ? Number((stCompleted / stStarted * 100).toFixed(1)) : 0;
+          return {
+            startupId: st.id,
+            startupName: st.name,
+            visits: startupParticipants.size,
+            uniqueParticipants: startupParticipants.size,
+            missionsStarted: stStarted,
+            missionsCompleted: stCompleted,
+            missionsPending: stPending,
+            completionRate: stCompletionRate,
+            pointsIssued: stPointsIssued
+          };
+        });
+        const dayBuckets = /* @__PURE__ */ new Map();
+        for (const d of DAILY_AWARD_DAYS2) {
+          dayBuckets.set(d.eventDate, {
+            date: d.eventDate,
+            day: d.shortLabel,
+            scans: 0,
+            missionsStarted: 0,
+            missionsCompleted: 0,
+            missionsExpired: 0,
+            pointsAwarded: 0,
+            activeUserIds: /* @__PURE__ */ new Set()
+          });
+        }
+        for (const pm of pmRes.rows) {
+          if (pm.started_at_ms !== null) {
+            const startDate = formatMsToBrasiliaDate2(toSafeNumber(pm.started_at_ms, 0));
+            const bucket = startDate ? dayBuckets.get(startDate) : void 0;
+            if (bucket) {
+              bucket.missionsStarted += 1;
+              bucket.activeUserIds.add(pm.participant_id);
+            }
+          }
+          if (pm.status === "Conclu\xEDda" && pm.completed_at_ms !== null) {
+            const compDate = formatMsToBrasiliaDate2(toSafeNumber(pm.completed_at_ms, 0));
+            const bucket = compDate ? dayBuckets.get(compDate) : void 0;
+            if (bucket) {
+              bucket.missionsCompleted += 1;
+              bucket.activeUserIds.add(pm.participant_id);
+            }
+          }
+          if (isMissionExpired(pm) && pm.target_end_at_ms !== null) {
+            const expDate = formatMsToBrasiliaDate2(toSafeNumber(pm.target_end_at_ms, 0));
+            const bucket = expDate ? dayBuckets.get(expDate) : void 0;
+            if (bucket) {
+              bucket.missionsExpired += 1;
+            }
+          }
+        }
+        for (const scan of qrScanRes.rows) {
+          const scanDate = parseStoredDateToBrasiliaIso2(scan.scanned_at);
+          const bucket = scanDate ? dayBuckets.get(scanDate) : void 0;
+          if (bucket) {
+            bucket.scans += 1;
+            bucket.activeUserIds.add(scan.participant_id);
+          }
+        }
+        for (const comp of compRes.rows) {
+          const subDate = parseStoredDateToBrasiliaIso2(comp.submitted_at);
+          const bucket = subDate ? dayBuckets.get(subDate) : void 0;
+          if (bucket) {
+            bucket.activeUserIds.add(comp.participant_id);
+          }
+        }
+        for (const tx of txRes.rows) {
+          if (!isEffectivePositiveCredit(tx)) continue;
+          const txDate = parseStoredDateToBrasiliaIso2(tx.created_at);
+          const bucket = txDate ? dayBuckets.get(txDate) : void 0;
+          if (bucket) {
+            bucket.pointsAwarded += toSafeNumber(tx.points_delta, 0);
+            bucket.activeUserIds.add(tx.participant_id);
+          }
+        }
+        const engagementByDay = DAILY_AWARD_DAYS2.map((d) => {
+          const b = dayBuckets.get(d.eventDate);
+          const completionRate = b.missionsStarted > 0 ? Number((b.missionsCompleted / b.missionsStarted * 100).toFixed(1)) : 0;
+          return {
+            date: b.date,
+            day: b.day,
+            scans: b.scans,
+            missions: b.missionsCompleted,
+            missionsStarted: b.missionsStarted,
+            missionsCompleted: b.missionsCompleted,
+            missionsExpired: b.missionsExpired,
+            completionRate,
+            pointsAwarded: b.pointsAwarded,
+            activeUsers: b.activeUserIds.size
+          };
+        });
+        const missionStatsMap = /* @__PURE__ */ new Map();
+        for (const pm of pmRes.rows) {
+          const current = missionStatsMap.get(pm.mission_id) || { starts: 0, completions: 0 };
+          if (pm.started_at_ms !== null) current.starts += 1;
+          if (pm.status === "Conclu\xEDda") current.completions += 1;
+          missionStatsMap.set(pm.mission_id, current);
+        }
+        const missionPerformance = missionsRes.rows.filter((m) => toBool(m.active, false)).map((m) => {
+          const stats = missionStatsMap.get(m.id) || { starts: 0, completions: 0 };
+          return {
+            missionId: m.id,
+            title: m.title,
+            startupName: m.startup_name,
+            category: m.category,
+            points: toSafeNumber(m.points, 0),
+            starts: stats.starts,
+            completions: stats.completions
+          };
+        }).sort(
+          (a, b) => b.completions - a.completions || b.starts - a.starts || a.title.localeCompare(b.title)
+        );
+        return {
+          registeredParticipants: totalParticipants,
+          activeParticipants,
+          inactiveParticipants,
+          startedMissions,
+          completedMissions,
+          expiredMissions,
+          missionCompletionRate,
+          averageCompletionSeconds,
+          totalSpeedBonusAwarded,
+          qrCodesScanned,
+          registeredStartups,
+          totalPointsDistributed,
+          participationRate,
+          engagementByDay,
+          participationByStartup,
+          missionPerformance
+        };
+      });
+    }
+  };
+}
+
+// server/repositories/evidenceValidation/evidenceValidationRepository.pg.ts
+var VALID_EVIDENCE_TYPES2 = [
+  "photo",
+  "print",
+  "video",
+  "photo_or_video",
+  "text",
+  "file",
+  "both"
+];
+var TxAbortWithResult2 = class extends Error {
+  result;
+  constructor(result) {
+    super("TX_ABORT_WITH_RESULT");
+    this.result = result;
+  }
+};
+function resolveSubmissionDateKeyBrasilia2(submittedAtStr, completionId) {
+  const brMatch = submittedAtStr.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+  if (brMatch) {
+    return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
+  }
+  const isoMatch = submittedAtStr.match(/(\d{4}-\d{2}-\d{2})/);
+  if (isoMatch) {
+    return isoMatch[1];
+  }
+  const idMsMatch = completionId.match(/^val-(\d{13})/);
+  if (idMsMatch) {
+    const ms = Number(idMsMatch[1]);
+    if (Number.isFinite(ms)) {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/Sao_Paulo",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      }).format(new Date(ms));
+      return parts;
+    }
+  }
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(/* @__PURE__ */ new Date());
+}
+function checkMissionBeforeAvailableFrom2(availableFrom, nowMs = Date.now()) {
+  if (!availableFrom) {
+    return { blocked: false, availableFromIso: null };
+  }
+  const raw = String(availableFrom).trim();
+  if (!raw) {
+    return { blocked: false, availableFromIso: null };
+  }
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) {
+    return { blocked: false, availableFromIso: null };
+  }
+  return {
+    blocked: nowMs < parsed,
+    availableFromIso: new Date(parsed).toISOString()
+  };
+}
+function mapPgValidationRow(row, evidenceFiles) {
+  const files = evidenceFiles && evidenceFiles.length > 0 ? evidenceFiles : void 0;
+  const submittedAtStr = String(row.submitted_at);
+  return {
+    id: String(row.id),
+    participantId: String(row.participant_id),
+    participantName: String(row.participant_name),
+    missionId: String(row.mission_id),
+    missionTitle: String(row.mission_title),
+    startupId: String(row.startup_id),
+    startupName: String(row.startup_name),
+    submittedAt: submittedAtStr,
+    submittedDate: resolveSubmissionDateKeyBrasilia2(submittedAtStr, String(row.id)),
+    evidenceDescription: String(row.evidence_description),
+    evidenceCode: String(row.evidence_code),
+    evidenceFileName: row.evidence_file_name ? String(row.evidence_file_name) : void 0,
+    evidenceMimeType: row.evidence_mime_type ? String(row.evidence_mime_type) : void 0,
+    evidenceSizeBytes: row.evidence_size_bytes !== null && row.evidence_size_bytes !== void 0 ? toSafeNumber(row.evidence_size_bytes, 0) : void 0,
+    evidenceDurationSeconds: row.evidence_duration_seconds !== null && row.evidence_duration_seconds !== void 0 ? toSafeNumber(row.evidence_duration_seconds, 0) : null,
+    rejectionReason: row.rejection_reason ? String(row.rejection_reason) : null,
+    reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
+    reviewedAt: row.reviewed_at ? String(row.reviewed_at) : null,
+    reversedPoints: row.reversed_points !== null && row.reversed_points !== void 0 ? toSafeNumber(row.reversed_points, 0) : 0,
+    reversedAt: row.reversed_at ? String(row.reversed_at) : null,
+    trackId: row.track_id ? String(row.track_id) : null,
+    hasFile: Boolean(row.evidence_stored_name) || Boolean(files && files.length > 0),
+    evidenceFiles: files,
+    pointsAwarded: toSafeNumber(row.points_awarded, 0),
+    status: row.status
+  };
+}
+function formatNowBr2(nowMs) {
+  return new Date(nowMs).toLocaleString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+function createPgEvidenceValidationRepository(pool, options = {}) {
+  const schemaName = options.schemaName;
+  if (schemaName && !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schemaName)) {
+    throw new Error(`Nome de schema PostgreSQL inv\xE1lido: "${schemaName}"`);
+  }
+  const missionEngineRepo = createPgMissionEngineRepository(pool, { schemaName });
+  async function runTx(fn) {
+    return withPgTransaction(pool, async (client) => {
+      if (schemaName) {
+        await client.query(`SET LOCAL search_path TO "${schemaName}"`);
+      }
+      return fn(client);
+    });
+  }
+  async function runRead(fn) {
+    if (!schemaName) {
+      return fn(pool);
+    }
+    return runTx(fn);
+  }
+  async function getEvidenceFilesMapPg(client, completionIds) {
+    const map = /* @__PURE__ */ new Map();
+    if (completionIds.length === 0) return map;
+    const res = await client.query(
+      `SELECT id, completion_id, file_order, file_name, mime_type, size_bytes, duration_seconds
+       FROM mission_completion_files
+       WHERE completion_id = ANY($1::text[])
+       ORDER BY completion_id ASC, file_order ASC`,
+      [completionIds]
+    );
+    for (const row of res.rows) {
+      const compId = String(row.completion_id);
+      const fileId = String(row.id);
+      const list = map.get(compId) || [];
+      list.push({
+        id: fileId,
+        completionId: compId,
+        fileOrder: toSafeNumber(row.file_order, list.length + 1),
+        fileName: String(row.file_name),
+        mimeType: String(row.mime_type),
+        sizeBytes: toSafeNumber(row.size_bytes, 0),
+        durationSeconds: row.duration_seconds !== null && row.duration_seconds !== void 0 ? toSafeNumber(row.duration_seconds, 0) : null,
+        url: `/api/evidences/${compId}/files/${fileId}`
+      });
+      map.set(compId, list);
+    }
+    return map;
+  }
+  async function listEnrichedAdminValidationsPg(client) {
+    const res = await client.query(
+      `SELECT mc.*,
+              m.track_id AS track_id,
+              p.image_publicity_consent AS participant_image_consent,
+              p.image_publicity_consent_version AS participant_image_consent_version,
+              CASE
+                WHEN mc.evidence_sha256 IS NOT NULL THEN (
+                  SELECT COUNT(DISTINCT mc2.participant_id)
+                  FROM mission_completions mc2
+                  WHERE mc2.evidence_sha256 = mc.evidence_sha256
+                    AND mc2.mission_id = mc.mission_id
+                    AND mc2.status IN ('Pendente', 'Aprovada')
+                )
+                ELSE 0
+              END AS shared_evidence_count
+       FROM mission_completions mc
+       LEFT JOIN participants p ON p.id = mc.participant_id
+       LEFT JOIN missions m ON m.id = mc.mission_id
+       ORDER BY mc.id DESC`
+    );
+    const ids = res.rows.map((r) => String(r.id));
+    const filesMap = await getEvidenceFilesMapPg(client, ids);
+    return res.rows.map((r) => ({
+      ...mapPgValidationRow(r, filesMap.get(String(r.id))),
+      sharedEvidenceCount: toSafeNumber(r.shared_evidence_count, 0),
+      participantImageConsent: toBool(r.participant_image_consent, false),
+      participantImageConsentVersion: r.participant_image_consent_version ? String(r.participant_image_consent_version) : null
+    }));
+  }
+  async function isTransactionReversedBySimulationPg(client, participantId, transactionId) {
+    const res = await client.query(
+      "SELECT id FROM points_transactions WHERE event_key = $1 LIMIT 1",
+      [`REVERSAL_SIMULATION:${participantId}:${transactionId}`]
+    );
+    return Boolean(res.rows[0]);
+  }
+  async function findActiveTransactionByEventKeysPg(client, participantId, eventKeys) {
+    for (const key of eventKeys) {
+      const res = await client.query("SELECT id, points_delta, event_key FROM points_transactions WHERE event_key = $1 LIMIT 1", [
+        key
+      ]);
+      const tx = res.rows[0];
+      if (tx && !await isTransactionReversedBySimulationPg(client, participantId, tx.id)) {
+        return {
+          id: tx.id,
+          points_delta: toSafeNumber(tx.points_delta, 0),
+          event_key: tx.event_key
+        };
+      }
+    }
+    return void 0;
+  }
+  async function checkSha256DuplicityPg(client, params) {
+    const sameComp = await client.query(
+      `SELECT id, mission_id, mission_title
+       FROM mission_completions
+       WHERE evidence_sha256 = $1
+         AND participant_id = $2
+         AND status IN ('Pendente', 'Aprovada')
+       LIMIT 1`,
+      [params.sha256, params.participantId]
+    );
+    const sameFile = sameComp.rows[0] || (await client.query(
+      `SELECT mc.id, mc.mission_id, mc.mission_title
+           FROM mission_completion_files mcf
+           INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
+           WHERE mcf.sha256 = $1
+             AND mc.participant_id = $2
+             AND mc.status IN ('Pendente', 'Aprovada')
+           LIMIT 1`,
+      [params.sha256, params.participantId]
+    )).rows[0];
+    if (sameFile) {
+      return {
+        ok: false,
+        error: `Este arquivo j\xE1 foi utilizado por voc\xEA na miss\xE3o "${sameFile.mission_title}". Envie uma evid\xEAncia in\xE9dita.`
+      };
+    }
+    const otherComp = await client.query(
+      `SELECT id, mission_id, mission_title, participant_id
+       FROM mission_completions
+       WHERE evidence_sha256 = $1
+         AND participant_id != $2
+         AND status IN ('Pendente', 'Aprovada')
+       LIMIT 1`,
+      [params.sha256, params.participantId]
+    );
+    const otherFile = otherComp.rows[0] || (await client.query(
+      `SELECT mc.id, mc.mission_id, mc.mission_title, mc.participant_id
+           FROM mission_completion_files mcf
+           INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
+           WHERE mcf.sha256 = $1
+             AND mc.participant_id != $2
+             AND mc.status IN ('Pendente', 'Aprovada')
+           LIMIT 1`,
+      [params.sha256, params.participantId]
+    )).rows[0];
+    if (otherFile) {
+      const isAllowedCollectivePhoto = params.allowSharedEvidence && otherFile.mission_id === params.missionId;
+      if (!isAllowedCollectivePhoto) {
+        return {
+          ok: false,
+          error: "Este arquivo j\xE1 foi enviado anteriormente em outra submiss\xE3o. Utilize um registro in\xE9dito para esta miss\xE3o."
+        };
+      }
+    }
+    return { ok: true };
+  }
+  async function validateSequentialAndDuplicityInTx(client, params) {
+    const missionId = String(params.missionRow.id);
+    if (params.isOfficial && toSafeNumber(params.missionRow.sequence_order, 0) > 1) {
+      const seqOrder = toSafeNumber(params.missionRow.sequence_order, 0);
+      const prevRes = await client.query(
+        `SELECT id, title
+         FROM missions
+         WHERE COALESCE(track_id, 'default') = $1
+           AND sequence_order = $2
+           AND active = TRUE
+         LIMIT 1`,
+        [params.missionTrackKey, seqOrder - 1]
+      );
+      const prevMission = prevRes.rows[0];
+      if (prevMission) {
+        const prevCompleteTx = await findActiveTransactionByEventKeysPg(
+          client,
+          params.participantId,
+          [
+            `COMPLETE:${params.participantId}:${prevMission.id}`,
+            `COMPLETE:${params.participantId}:${prevMission.id}:POST_SIM_REV`
+          ]
+        );
+        const prevPmRes = await client.query(
+          "SELECT status FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 LIMIT 1",
+          [params.participantId, prevMission.id]
+        );
+        const prevPm = prevPmRes.rows[0];
+        if (!prevCompleteTx && (!prevPm || prevPm.status !== "Conclu\xEDda")) {
+          throw new TxAbortWithResult2({
+            ok: false,
+            httpStatus: 403,
+            code: "MISSION_LOCKED",
+            error: `Bloqueio sequencial: conclua e aguarde a aprova\xE7\xE3o da Miss\xE3o 0${seqOrder - 1} antes de enviar evid\xEAncias desta miss\xE3o.`
+          });
+        }
+      }
+    }
+    const existingCompleteTx = await findActiveTransactionByEventKeysPg(
+      client,
+      params.participantId,
+      [
+        `COMPLETE:${params.participantId}:${missionId}`,
+        `COMPLETE:${params.participantId}:${missionId}:POST_SIM_REV`
+      ]
+    );
+    const existingPmRes = await client.query(
+      "SELECT status, started_at_ms, target_end_at_ms FROM participant_missions WHERE participant_id = $1 AND mission_id = $2 LIMIT 1",
+      [params.participantId, missionId]
+    );
+    const existingPmRow = existingPmRes.rows[0];
+    const existingPm = existingPmRow ? {
+      status: String(existingPmRow.status),
+      started_at_ms: existingPmRow.started_at_ms !== null && existingPmRow.started_at_ms !== void 0 ? toSafeNumber(existingPmRow.started_at_ms, 0) : null,
+      target_end_at_ms: existingPmRow.target_end_at_ms !== null && existingPmRow.target_end_at_ms !== void 0 ? toSafeNumber(existingPmRow.target_end_at_ms, 0) : null
+    } : void 0;
+    const existingSubRes = await client.query(
+      `SELECT id, status
+       FROM mission_completions
+       WHERE participant_id = $1
+         AND mission_id = $2
+         AND status IN ('Pendente', 'Aprovada')
+       LIMIT 1`,
+      [params.participantId, missionId]
+    );
+    const existingSub = existingSubRes.rows[0];
+    if (existingCompleteTx || existingPm && existingPm.status === "Conclu\xEDda" || existingSub) {
+      throw new TxAbortWithResult2({
+        ok: false,
+        httpStatus: 409,
+        code: "EVIDENCE_ALREADY_SUBMITTED",
+        error: existingSub?.status === "Pendente" ? "Voc\xEA j\xE1 enviou uma evid\xEAncia para esta miss\xE3o e ela est\xE1 aguardando valida\xE7\xE3o." : "Esta miss\xE3o j\xE1 foi conclu\xEDda e validada anteriormente."
+      });
+    }
+    return { existingPm };
+  }
+  return {
+    driver: "postgres",
+    async submitEvidenceUpload(input) {
+      const storageDir = input.storageDir || EVIDENCE_STORAGE_DIR;
+      const nowMs = input.nowMs ?? Date.now();
+      const preCheck = await runRead(async (client) => {
+        const partRes = await client.query(
+          "SELECT id, name, role, status FROM participants WHERE id = $1 AND UPPER(role) = 'PARTICIPANT' LIMIT 1",
+          [input.participantId]
+        );
+        const missionRes = await client.query(
+          "SELECT * FROM missions WHERE id = $1 AND active = TRUE LIMIT 1",
+          [input.missionId]
+        );
+        return { participantRow: partRes.rows[0], missionRow: missionRes.rows[0] };
+      });
+      if (!preCheck.participantRow) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o de participante inv\xE1lida ou expirada."
+        };
+      }
+      if (String(preCheck.participantRow.status) === "Desclassificado") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PARTICIPANT_DISQUALIFIED",
+          error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+        };
+      }
+      const missionRow = preCheck.missionRow;
+      if (!missionRow) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: "MISSION_NOT_FOUND",
+          error: "Miss\xE3o n\xE3o encontrada ou inativa."
+        };
+      }
+      const availCheck = checkMissionBeforeAvailableFrom2(missionRow.available_from, nowMs);
+      if (availCheck.blocked) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "MISSION_NOT_AVAILABLE_YET",
+          availableFrom: availCheck.availableFromIso,
+          error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${availCheck.availableFromIso}).`
+        };
+      }
+      if (!toBool(missionRow.requires_evidence, false)) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "EVIDENCE_NOT_REQUIRED",
+          error: "Esta miss\xE3o n\xE3o exige o envio de evid\xEAncia por arquivo."
+        };
+      }
+      const requiredEvidenceCount = Math.max(1, toSafeNumber(missionRow.required_evidence_count, 1));
+      if (requiredEvidenceCount > 1) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "MULTIPLE_EVIDENCE_REQUIRED",
+          error: `Esta miss\xE3o exige o envio de exatamente ${requiredEvidenceCount} imagens na mesma submiss\xE3o.`
+        };
+      }
+      const rawEvType = String(missionRow.evidence_type || "photo").toLowerCase();
+      const requiredType = VALID_EVIDENCE_TYPES2.includes(
+        rawEvType
+      ) ? rawEvType : "photo";
+      if (requiredType === "text") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "TEXT_EVIDENCE_ONLY",
+          error: "Esta miss\xE3o exige resposta em texto pela rota de submiss\xE3o de texto."
+        };
+      }
+      const maxVideoSeconds = missionRow.max_video_seconds !== null && missionRow.max_video_seconds !== void 0 ? toSafeNumber(missionRow.max_video_seconds, 0) : null;
+      const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
+      let completionPoints = 0;
+      if (isOfficial) {
+        const rawComp = missionRow.completion_points;
+        const parsedComp = toSafeNumber(rawComp, 0);
+        if (rawComp === null || rawComp === void 0 || !Number.isInteger(parsedComp) || parsedComp <= 0) {
+          return {
+            ok: false,
+            httpStatus: 500,
+            code: "INVALID_CIRCUIT_SCORING",
+            error: `A miss\xE3o oficial "${missionRow.title}" n\xE3o possui completion_points din\xE2mico v\xE1lido no banco.`
+          };
+        }
+        completionPoints = parsedComp;
+      } else {
+        completionPoints = toSafeNumber(missionRow.points, 0);
+      }
+      const fileCheck = validateAndDetectEvidenceFile({
+        buffer: input.buffer,
+        originalName: input.originalName,
+        declaredMimeType: input.declaredMimeType,
+        requiredType,
+        maxVideoSeconds
+      });
+      if (!fileCheck.ok) {
+        return fileCheck;
+      }
+      saveEvidenceFileToDisk(input.buffer, fileCheck.storedName, storageDir);
+      const cleanupFile = () => deleteEvidenceFileIfExists(fileCheck.storedName, storageDir);
+      const participantName = input.participantName || String(preCheck.participantRow.name);
+      const newId = `val-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const evidenceCode = `EV-${String(nowMs).slice(-6)}`;
+      const nowStr = formatNowBr2(nowMs);
+      const description = (input.description || "").trim() || `Arquivo enviado: ${fileCheck.safeDisplayName}`;
+      const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+      const allowSharedEvidence = toBool(missionRow.allow_shared_evidence, false);
+      try {
+        const created = await runTx(async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtext('EVIDENCE_SHA256:' || $1))", [
+            fileCheck.sha256
+          ]);
+          const partLock = await client.query(
+            "SELECT id, status FROM participants WHERE id = $1 FOR UPDATE",
+            [input.participantId]
+          );
+          if (!partLock.rows[0] || String(partLock.rows[0].status) === "Desclassificado") {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 403,
+              code: "PARTICIPANT_DISQUALIFIED",
+              error: "Participante ineleg\xEDvel para envio de evid\xEAncia."
+            });
+          }
+          const { existingPm } = await validateSequentialAndDuplicityInTx(client, {
+            participantId: input.participantId,
+            missionRow,
+            isOfficial,
+            missionTrackKey
+          });
+          const shaCheck = await checkSha256DuplicityPg(client, {
+            sha256: fileCheck.sha256,
+            participantId: input.participantId,
+            missionId: String(missionRow.id),
+            allowSharedEvidence
+          });
+          if (!shaCheck.ok) {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 409,
+              code: "DUPLICATE_EVIDENCE_FILE",
+              error: shaCheck.error
+            });
+          }
+          await client.query(
+            `INSERT INTO mission_completions (
+               id, event_id, participant_id, participant_name, mission_id, mission_title,
+               startup_id, startup_name, submitted_at, evidence_description,
+               evidence_code, evidence_file_name, evidence_stored_name,
+               evidence_mime_type, evidence_size_bytes, evidence_sha256,
+               evidence_duration_seconds, points_awarded, status
+             ) VALUES (
+               $1, 'default', $2, $3, $4, $5,
+               $6, $7, $8, $9,
+               $10, $11, $12,
+               $13, $14, $15,
+               $16, $17, 'Pendente'
+             )`,
+            [
+              newId,
+              input.participantId,
+              participantName,
+              String(missionRow.id),
+              String(missionRow.title),
+              String(missionRow.startup_id),
+              String(missionRow.startup_name),
+              nowStr,
+              description,
+              evidenceCode,
+              fileCheck.safeDisplayName,
+              fileCheck.storedName,
+              fileCheck.mimeType,
+              fileCheck.sizeBytes,
+              fileCheck.sha256,
+              fileCheck.durationSeconds,
+              completionPoints
+            ]
+          );
+          if (isOfficial) {
+            const frozenElapsed = existingPm?.started_at_ms ? Math.max(0, Math.round((nowMs - existingPm.started_at_ms) / 1e3)) : 0;
+            await client.query(
+              `UPDATE participant_missions
+               SET status = 'Em andamento',
+                   submitted_at_ms = $1,
+                   elapsed_seconds = $2
+               WHERE participant_id = $3 AND mission_id = $4`,
+              [nowMs, frozenElapsed, input.participantId, String(missionRow.id)]
+            );
+            const seqResult = await missionEngineRepo.completeSequentialMission({
+              participantId: input.participantId,
+              missionId: String(missionRow.id),
+              sourceType: "Miss\xE3o",
+              sourceCompletionId: newId,
+              nowMs,
+              existingClient: client
+            });
+            if (!seqResult.ok) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: seqResult.httpStatus,
+                code: seqResult.status,
+                error: seqResult.message
+              });
+            }
+            await client.query("UPDATE mission_completions SET points_awarded = $1 WHERE id = $2", [
+              seqResult.missionPointsAwarded,
+              newId
+            ]);
+          } else {
+            const extraRes = await missionEngineRepo.completeExtraMission({
+              participantId: input.participantId,
+              missionId: String(missionRow.id),
+              sourceCompletionId: newId,
+              nowMs,
+              existingClient: client
+            });
+            if (!extraRes.ok) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: extraRes.httpStatus,
+                code: extraRes.code || "EXTRA_MISSION_ERROR",
+                error: extraRes.error
+              });
+            }
+            await client.query("UPDATE mission_completions SET points_awarded = $1 WHERE id = $2", [
+              extraRes.pointsAwarded,
+              newId
+            ]);
+          }
+          await revalidateActiveHomologationsPg(
+            client,
+            "Novo envio de evid\xEAncia com pontua\xE7\xE3o contabilizada",
+            nowMs
+          );
+          const createdRes = await client.query(
+            "SELECT * FROM mission_completions WHERE id = $1 LIMIT 1",
+            [newId]
+          );
+          return mapPgValidationRow(createdRes.rows[0]);
+        });
+        return { ok: true, httpStatus: 201, data: created };
+      } catch (err) {
+        cleanupFile();
+        if (err instanceof TxAbortWithResult2) {
+          return err.result;
+        }
+        if (isPgUniqueViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EVIDENCE_ALREADY_SUBMITTED",
+            error: "Voc\xEA j\xE1 possui uma evid\xEAncia ativa ou aprovada para esta miss\xE3o."
+          };
+        }
+        throw err;
+      }
+    },
+    async submitEvidenceBatch(input) {
+      const storageDir = input.storageDir || EVIDENCE_STORAGE_DIR;
+      const nowMs = input.nowMs ?? Date.now();
+      const preCheck = await runRead(async (client) => {
+        const partRes = await client.query(
+          "SELECT id, name, role, status FROM participants WHERE id = $1 AND UPPER(role) = 'PARTICIPANT' LIMIT 1",
+          [input.participantId]
+        );
+        const missionRes = await client.query(
+          "SELECT * FROM missions WHERE id = $1 AND active = TRUE LIMIT 1",
+          [input.missionId]
+        );
+        return { participantRow: partRes.rows[0], missionRow: missionRes.rows[0] };
+      });
+      if (!preCheck.participantRow) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o de participante inv\xE1lida ou expirada."
+        };
+      }
+      if (String(preCheck.participantRow.status) === "Desclassificado") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PARTICIPANT_DISQUALIFIED",
+          error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+        };
+      }
+      const missionRow = preCheck.missionRow;
+      if (!missionRow) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: "MISSION_NOT_FOUND",
+          error: "Miss\xE3o n\xE3o encontrada ou inativa."
+        };
+      }
+      const availCheck = checkMissionBeforeAvailableFrom2(missionRow.available_from, nowMs);
+      if (availCheck.blocked) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "MISSION_NOT_AVAILABLE_YET",
+          availableFrom: availCheck.availableFromIso,
+          error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${availCheck.availableFromIso}).`
+        };
+      }
+      if (!toBool(missionRow.requires_evidence, false)) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "EVIDENCE_NOT_REQUIRED",
+          error: "Esta miss\xE3o n\xE3o exige o envio de evid\xEAncia por arquivo."
+        };
+      }
+      const requiredEvidenceCount = Math.max(1, toSafeNumber(missionRow.required_evidence_count, 1));
+      if (requiredEvidenceCount <= 1) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "SINGLE_EVIDENCE_ONLY",
+          error: "Esta miss\xE3o aceita apenas 1 arquivo de evid\xEAncia pela rota padr\xE3o de envio."
+        };
+      }
+      if (!Array.isArray(input.files) || input.files.length !== requiredEvidenceCount) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_EVIDENCE_COUNT",
+          error: `Esta miss\xE3o exige exatamente ${requiredEvidenceCount} imagens na mesma submiss\xE3o (recebido: ${Array.isArray(input.files) ? input.files.length : 0}).`
+        };
+      }
+      const rawEvType = String(missionRow.evidence_type || "print").toLowerCase();
+      const requiredType = VALID_EVIDENCE_TYPES2.includes(
+        rawEvType
+      ) ? rawEvType : "print";
+      if (requiredType === "text") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "TEXT_EVIDENCE_ONLY",
+          error: "Esta miss\xE3o exige resposta em texto pela rota de submiss\xE3o de texto."
+        };
+      }
+      const maxVideoSeconds = missionRow.max_video_seconds !== null && missionRow.max_video_seconds !== void 0 ? toSafeNumber(missionRow.max_video_seconds, 0) : null;
+      const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
+      let completionPoints = 0;
+      if (isOfficial) {
+        const rawComp = missionRow.completion_points;
+        const parsedComp = toSafeNumber(rawComp, 0);
+        if (rawComp === null || rawComp === void 0 || !Number.isInteger(parsedComp) || parsedComp <= 0) {
+          return {
+            ok: false,
+            httpStatus: 500,
+            code: "INVALID_CIRCUIT_SCORING",
+            error: `A miss\xE3o oficial "${missionRow.title}" n\xE3o possui completion_points din\xE2mico v\xE1lido no banco.`
+          };
+        }
+        completionPoints = parsedComp;
+      } else {
+        completionPoints = toSafeNumber(missionRow.points, 0);
+      }
+      const validatedFiles = [];
+      const seenBatchHashes = /* @__PURE__ */ new Set();
+      for (let i = 0; i < input.files.length; i += 1) {
+        const item = input.files[i];
+        const check = validateAndDetectEvidenceFile({
+          buffer: item.buffer,
+          originalName: item.originalName,
+          declaredMimeType: item.declaredMimeType,
+          requiredType,
+          maxVideoSeconds
+        });
+        if (!check.ok) {
+          return {
+            ok: false,
+            httpStatus: check.httpStatus,
+            code: check.code,
+            error: `Imagem ${i + 1}: ${check.error}`
+          };
+        }
+        if (seenBatchHashes.has(check.sha256)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "DUPLICATE_EVIDENCE_FILE_IN_BATCH",
+            error: "As imagens enviadas devem ser diferentes entre si. Envie registros distintos no mesmo lote."
+          };
+        }
+        seenBatchHashes.add(check.sha256);
+        validatedFiles.push({
+          buffer: item.buffer,
+          safeDisplayName: check.safeDisplayName,
+          storedName: check.storedName,
+          mimeType: check.mimeType,
+          sizeBytes: check.sizeBytes,
+          sha256: check.sha256,
+          durationSeconds: check.durationSeconds
+        });
+      }
+      const writtenStoredNames = [];
+      const cleanupWrittenFiles = () => {
+        for (const storedName of writtenStoredNames) {
+          deleteEvidenceFileIfExists(storedName, storageDir);
+        }
+      };
+      try {
+        for (const vf of validatedFiles) {
+          saveEvidenceFileToDisk(vf.buffer, vf.storedName, storageDir);
+          writtenStoredNames.push(vf.storedName);
+        }
+      } catch (writeErr) {
+        cleanupWrittenFiles();
+        return {
+          ok: false,
+          httpStatus: 500,
+          code: "STORAGE_WRITE_ERROR",
+          error: `Falha ao armazenar os arquivos de evid\xEAncia: ${writeErr?.message || "erro de escrita"}.`
+        };
+      }
+      const participantName = input.participantName || String(preCheck.participantRow.name);
+      const newId = `val-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const evidenceCode = `EV-${String(nowMs).slice(-6)}`;
+      const nowIso = new Date(nowMs).toISOString();
+      const nowStr = formatNowBr2(nowMs);
+      const firstFile = validatedFiles[0];
+      const description = (input.description || "").trim() || `Conjunto com ${validatedFiles.length} imagens enviadas: ${validatedFiles.map((f) => f.safeDisplayName).join(", ")}`;
+      const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+      const allowSharedEvidence = toBool(missionRow.allow_shared_evidence, false);
+      try {
+        const created = await runTx(async (client) => {
+          const sortedHashes = [...validatedFiles.map((f) => f.sha256)].sort();
+          for (const hash of sortedHashes) {
+            await client.query("SELECT pg_advisory_xact_lock(hashtext('EVIDENCE_SHA256:' || $1))", [
+              hash
+            ]);
+          }
+          const partLock = await client.query(
+            "SELECT id, status FROM participants WHERE id = $1 FOR UPDATE",
+            [input.participantId]
+          );
+          if (!partLock.rows[0] || String(partLock.rows[0].status) === "Desclassificado") {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 403,
+              code: "PARTICIPANT_DISQUALIFIED",
+              error: "Participante ineleg\xEDvel para envio de evid\xEAncia."
+            });
+          }
+          const { existingPm } = await validateSequentialAndDuplicityInTx(client, {
+            participantId: input.participantId,
+            missionRow,
+            isOfficial,
+            missionTrackKey
+          });
+          for (let i = 0; i < validatedFiles.length; i += 1) {
+            const vf = validatedFiles[i];
+            const shaCheck = await checkSha256DuplicityPg(client, {
+              sha256: vf.sha256,
+              participantId: input.participantId,
+              missionId: String(missionRow.id),
+              allowSharedEvidence
+            });
+            if (!shaCheck.ok) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: 409,
+                code: "DUPLICATE_EVIDENCE_FILE",
+                error: `Imagem ${i + 1}: ${shaCheck.error}`
+              });
+            }
+          }
+          await client.query(
+            `INSERT INTO mission_completions (
+               id, event_id, participant_id, participant_name, mission_id, mission_title,
+               startup_id, startup_name, submitted_at, evidence_description,
+               evidence_code, evidence_file_name, evidence_stored_name,
+               evidence_mime_type, evidence_size_bytes, evidence_sha256,
+               evidence_duration_seconds, points_awarded, status
+             ) VALUES (
+               $1, 'default', $2, $3, $4, $5,
+               $6, $7, $8, $9,
+               $10, $11, $12,
+               $13, $14, $15,
+               $16, $17, 'Pendente'
+             )`,
+            [
+              newId,
+              input.participantId,
+              participantName,
+              String(missionRow.id),
+              String(missionRow.title),
+              String(missionRow.startup_id),
+              String(missionRow.startup_name),
+              nowStr,
+              description,
+              evidenceCode,
+              firstFile.safeDisplayName,
+              firstFile.storedName,
+              firstFile.mimeType,
+              firstFile.sizeBytes,
+              firstFile.sha256,
+              firstFile.durationSeconds,
+              completionPoints
+            ]
+          );
+          for (let idx = 0; idx < validatedFiles.length; idx += 1) {
+            const vf = validatedFiles[idx];
+            const fileId = `evf-${nowMs}-${idx + 1}-${Math.random().toString(36).slice(2, 6)}`;
+            await client.query(
+              `INSERT INTO mission_completion_files (
+                 id, completion_id, file_order, file_name, stored_name,
+                 mime_type, size_bytes, sha256, duration_seconds, created_at
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+              [
+                fileId,
+                newId,
+                idx + 1,
+                vf.safeDisplayName,
+                vf.storedName,
+                vf.mimeType,
+                vf.sizeBytes,
+                vf.sha256,
+                vf.durationSeconds,
+                nowIso
+              ]
+            );
+          }
+          if (isOfficial) {
+            const frozenElapsed = existingPm?.started_at_ms ? Math.max(0, Math.round((nowMs - existingPm.started_at_ms) / 1e3)) : 0;
+            await client.query(
+              `UPDATE participant_missions
+               SET status = 'Em andamento',
+                   submitted_at_ms = $1,
+                   elapsed_seconds = $2
+               WHERE participant_id = $3 AND mission_id = $4`,
+              [nowMs, frozenElapsed, input.participantId, String(missionRow.id)]
+            );
+            const seqResult = await missionEngineRepo.completeSequentialMission({
+              participantId: input.participantId,
+              missionId: String(missionRow.id),
+              sourceType: "Miss\xE3o",
+              sourceCompletionId: newId,
+              nowMs,
+              existingClient: client
+            });
+            if (!seqResult.ok) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: seqResult.httpStatus,
+                code: seqResult.status,
+                error: seqResult.message
+              });
+            }
+            await client.query("UPDATE mission_completions SET points_awarded = $1 WHERE id = $2", [
+              seqResult.missionPointsAwarded,
+              newId
+            ]);
+          } else {
+            const extraRes = await missionEngineRepo.completeExtraMission({
+              participantId: input.participantId,
+              missionId: String(missionRow.id),
+              sourceCompletionId: newId,
+              nowMs,
+              existingClient: client
+            });
+            if (!extraRes.ok) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: extraRes.httpStatus,
+                code: extraRes.code || "EXTRA_MISSION_ERROR",
+                error: extraRes.error
+              });
+            }
+            await client.query("UPDATE mission_completions SET points_awarded = $1 WHERE id = $2", [
+              extraRes.pointsAwarded,
+              newId
+            ]);
+          }
+          await revalidateActiveHomologationsPg(
+            client,
+            "Novo envio em lote de evid\xEAncias com pontua\xE7\xE3o contabilizada",
+            nowMs
+          );
+          const createdRes = await client.query(
+            "SELECT * FROM mission_completions WHERE id = $1 LIMIT 1",
+            [newId]
+          );
+          const filesMap = await getEvidenceFilesMapPg(client, [newId]);
+          return mapPgValidationRow(createdRes.rows[0], filesMap.get(newId));
+        });
+        return { ok: true, httpStatus: 201, data: created };
+      } catch (err) {
+        cleanupWrittenFiles();
+        if (err instanceof TxAbortWithResult2) {
+          return err.result;
+        }
+        if (isPgUniqueViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EVIDENCE_ALREADY_SUBMITTED",
+            error: "Voc\xEA j\xE1 possui uma evid\xEAncia ativa ou aprovada para esta miss\xE3o."
+          };
+        }
+        throw err;
+      }
+    },
+    async listParticipantEvidences(participantId) {
+      return runRead(async (client) => {
+        const res = await client.query(
+          "SELECT * FROM mission_completions WHERE participant_id = $1 ORDER BY id DESC",
+          [participantId]
+        );
+        const filesMap = await getEvidenceFilesMapPg(
+          client,
+          res.rows.map((r) => String(r.id))
+        );
+        return res.rows.map((r) => mapPgValidationRow(r, filesMap.get(String(r.id))));
+      });
+    },
+    async getEvidenceFileForDownload(completionId) {
+      return runRead(async (client) => {
+        const res = await client.query(
+          `SELECT id, participant_id, evidence_stored_name, evidence_file_name, evidence_mime_type
+           FROM mission_completions
+           WHERE id = $1
+           LIMIT 1`,
+          [completionId]
+        );
+        const row = res.rows[0];
+        if (!row || !row.evidence_stored_name) return null;
+        return {
+          completionId: String(row.id),
+          participantId: String(row.participant_id),
+          storedName: String(row.evidence_stored_name),
+          displayFileName: String(row.evidence_file_name || "evidencia"),
+          mimeType: String(row.evidence_mime_type || "application/octet-stream")
+        };
+      });
+    },
+    async getEvidenceBatchFileForDownload(completionId, fileId) {
+      return runRead(async (client) => {
+        const res = await client.query(
+          `SELECT mcf.id, mcf.completion_id, mcf.file_name, mcf.stored_name, mcf.mime_type,
+                  mc.participant_id
+           FROM mission_completion_files mcf
+           INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
+           WHERE mcf.completion_id = $1 AND mcf.id = $2
+           LIMIT 1`,
+          [completionId, fileId]
+        );
+        const row = res.rows[0];
+        if (!row || !row.stored_name) return null;
+        return {
+          completionId: String(row.completion_id),
+          participantId: String(row.participant_id),
+          storedName: String(row.stored_name),
+          displayFileName: String(row.file_name || "evidencia"),
+          mimeType: String(row.mime_type || "application/octet-stream")
+        };
+      });
+    },
+    async listAdminValidations() {
+      return runRead((client) => listEnrichedAdminValidationsPg(client));
+    },
+    async submitTextValidation(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const nowStr = formatNowBr2(nowMs);
+      const newId = `val-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const rawTextEvidence = String(input.evidenceDescription || "").trim();
+      const evidenceDescription = rawTextEvidence || "Registro enviado para valida\xE7\xE3o";
+      const evidenceCode = String(input.evidenceCode || `EV-${String(nowMs).slice(-6)}`).trim();
+      try {
+        const created = await runTx(async (client) => {
+          const partRes = await client.query(
+            "SELECT id, name, role, status FROM participants WHERE id = $1 AND UPPER(role) = 'PARTICIPANT' FOR UPDATE",
+            [input.participantId]
+          );
+          const partRow = partRes.rows[0];
+          if (!partRow) {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 401,
+              code: "AUTH_REQUIRED",
+              error: "Sess\xE3o de participante inv\xE1lida."
+            });
+          }
+          if (String(partRow.status) === "Desclassificado") {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 403,
+              code: "PARTICIPANT_DISQUALIFIED",
+              error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+            });
+          }
+          const missionRes = await client.query(
+            "SELECT * FROM missions WHERE id = $1 AND active = TRUE LIMIT 1",
+            [input.missionId]
+          );
+          const missionRow = missionRes.rows[0];
+          if (!missionRow) {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 404,
+              error: "Miss\xE3o n\xE3o encontrada ou inativa."
+            });
+          }
+          const availCheck = checkMissionBeforeAvailableFrom2(missionRow.available_from, nowMs);
+          if (availCheck.blocked) {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 403,
+              code: "MISSION_NOT_AVAILABLE_YET",
+              availableFrom: availCheck.availableFromIso,
+              error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${availCheck.availableFromIso}).`
+            });
+          }
+          const evType = String(missionRow.evidence_type || "").toLowerCase();
+          if (toBool(missionRow.requires_evidence, false) && evType !== "text") {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 400,
+              status: "EVIDENCE_REQUIRED",
+              code: "EVIDENCE_REQUIRED",
+              error: `A miss\xE3o "${missionRow.title}" exige o envio de arquivo de evid\xEAncia pela rota oficial de upload.`
+            });
+          }
+          if (evType === "text" && rawTextEvidence.length < 5) {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 400,
+              code: "TEXT_EVIDENCE_REQUIRED",
+              error: "Escreva uma resposta em texto v\xE1lida (m\xEDnimo de 5 caracteres) para concluir esta miss\xE3o."
+            });
+          }
+          const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
+          const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+          let completionPoints = 0;
+          if (isOfficial) {
+            const parsedComp = toSafeNumber(missionRow.completion_points, 0);
+            if (missionRow.completion_points === null || missionRow.completion_points === void 0 || !Number.isInteger(parsedComp) || parsedComp <= 0) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: 500,
+                code: "INVALID_CIRCUIT_SCORING",
+                error: `A miss\xE3o oficial "${missionRow.title}" n\xE3o possui completion_points din\xE2mico v\xE1lido no banco.`
+              });
+            }
+            completionPoints = parsedComp;
+          } else {
+            completionPoints = toSafeNumber(missionRow.points, 0);
+          }
+          const { existingPm } = await validateSequentialAndDuplicityInTx(client, {
+            participantId: input.participantId,
+            missionRow,
+            isOfficial,
+            missionTrackKey
+          });
+          const participantName = input.participantName || String(partRow.name);
+          await client.query(
+            `INSERT INTO mission_completions (
+               id, event_id, participant_id, participant_name, mission_id, mission_title,
+               startup_id, startup_name, submitted_at, evidence_description,
+               evidence_code, points_awarded, status
+             ) VALUES (
+               $1, 'default', $2, $3, $4, $5,
+               $6, $7, $8, $9,
+               $10, $11, 'Pendente'
+             )`,
+            [
+              newId,
+              input.participantId,
+              participantName,
+              String(missionRow.id),
+              String(missionRow.title),
+              String(missionRow.startup_id),
+              String(missionRow.startup_name),
+              nowStr,
+              evidenceDescription,
+              evidenceCode,
+              completionPoints
+            ]
+          );
+          if (isOfficial) {
+            const frozenElapsed = existingPm?.started_at_ms ? Math.max(0, Math.round((nowMs - existingPm.started_at_ms) / 1e3)) : 0;
+            await client.query(
+              `UPDATE participant_missions
+               SET status = 'Em andamento',
+                   submitted_at_ms = $1,
+                   elapsed_seconds = $2
+               WHERE participant_id = $3 AND mission_id = $4`,
+              [nowMs, frozenElapsed, input.participantId, String(missionRow.id)]
+            );
+            const seqResult = await missionEngineRepo.completeSequentialMission({
+              participantId: input.participantId,
+              missionId: String(missionRow.id),
+              sourceType: "Miss\xE3o",
+              sourceCompletionId: newId,
+              nowMs,
+              existingClient: client
+            });
+            if (!seqResult.ok) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: seqResult.httpStatus,
+                code: seqResult.status,
+                error: seqResult.message
+              });
+            }
+            await client.query("UPDATE mission_completions SET points_awarded = $1 WHERE id = $2", [
+              seqResult.missionPointsAwarded,
+              newId
+            ]);
+          } else {
+            const extraRes = await missionEngineRepo.completeExtraMission({
+              participantId: input.participantId,
+              missionId: String(missionRow.id),
+              sourceCompletionId: newId,
+              nowMs,
+              existingClient: client
+            });
+            if (!extraRes.ok) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: extraRes.httpStatus,
+                code: extraRes.code || "EXTRA_MISSION_ERROR",
+                error: extraRes.error
+              });
+            }
+            await client.query("UPDATE mission_completions SET points_awarded = $1 WHERE id = $2", [
+              extraRes.pointsAwarded,
+              newId
+            ]);
+          }
+          await revalidateActiveHomologationsPg(
+            client,
+            "Novo envio de evid\xEAncia com pontua\xE7\xE3o contabilizada",
+            nowMs
+          );
+          const createdRes = await client.query(
+            "SELECT * FROM mission_completions WHERE id = $1 LIMIT 1",
+            [newId]
+          );
+          return mapPgValidationRow(createdRes.rows[0]);
+        });
+        return { ok: true, httpStatus: 201, data: created };
+      } catch (err) {
+        if (err instanceof TxAbortWithResult2) {
+          return err.result;
+        }
+        if (isPgUniqueViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EVIDENCE_ALREADY_SUBMITTED",
+            error: "Voc\xEA j\xE1 possui uma valida\xE7\xE3o ativa ou aprovada para esta miss\xE3o."
+          };
+        }
+        throw err;
+      }
+    },
+    async reviewValidation(input) {
+      const normalizedRejectionReason = typeof input.rejectionReason === "string" && input.rejectionReason.trim().length > 0 ? input.rejectionReason.trim().slice(0, 500) : null;
+      if (input.decision !== "Aprovada" && input.decision !== "Rejeitada") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_DECISION",
+          error: 'Decis\xE3o inv\xE1lida. Utilize "Aprovada" ou "Rejeitada".'
+        };
+      }
+      if (input.decision === "Rejeitada" && !normalizedRejectionReason) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "REJECTION_REASON_REQUIRED",
+          error: "Justificativa administrativa obrigat\xF3ria para rejeitar e estornar uma evid\xEAncia."
+        };
+      }
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const nowBrStr = formatNowBr2(nowMs);
+      try {
+        const list = await runTx(async (client) => {
+          const lockedRes = await client.query(
+            "SELECT * FROM mission_completions WHERE id = $1 FOR UPDATE",
+            [input.validationId]
+          );
+          const lockedRow = lockedRes.rows[0];
+          if (!lockedRow) {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 404,
+              error: "Item de valida\xE7\xE3o n\xE3o encontrado."
+            });
+          }
+          const currentStatus = String(lockedRow.status);
+          const participantId = String(lockedRow.participant_id);
+          const missionId = String(lockedRow.mission_id);
+          const missionTitle = String(lockedRow.mission_title);
+          if (input.decision === "Aprovada") {
+            if (currentStatus === "Aprovada") {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: 409,
+                code: "VALIDATION_ALREADY_APPROVED",
+                error: "Esta evid\xEAncia j\xE1 foi conferida e aprovada anteriormente."
+              });
+            }
+            if (currentStatus === "Rejeitada") {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: 409,
+                code: "VALIDATION_ALREADY_REJECTED",
+                error: "Esta evid\xEAncia j\xE1 foi rejeitada e estornada e n\xE3o pode ser aprovada."
+              });
+            }
+            const upd = await client.query(
+              `UPDATE mission_completions
+               SET status = 'Aprovada',
+                   reviewed_by = $1,
+                   reviewed_at = $2
+               WHERE id = $3 AND status = 'Pendente'`,
+              [input.adminReviewer, nowIso, input.validationId]
+            );
+            if ((upd.rowCount || 0) === 0) {
+              throw new TxAbortWithResult2({
+                ok: false,
+                httpStatus: 409,
+                code: "VALIDATION_ALREADY_REVIEWED",
+                error: "Este item de confer\xEAncia j\xE1 foi revisado anteriormente."
+              });
+            }
+            await revalidateActiveHomologationsPg(
+              client,
+              `Confer\xEAncia administrativa aprovada (${missionTitle})`,
+              nowMs
+            );
+            return listEnrichedAdminValidationsPg(client);
+          }
+          if (currentStatus === "Rejeitada" || lockedRow.reversed_at) {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 409,
+              code: "VALIDATION_ALREADY_REJECTED",
+              error: "Esta evid\xEAncia j\xE1 foi rejeitada e estornada anteriormente."
+            });
+          }
+          const partRes = await client.query(
+            "SELECT * FROM participants WHERE id = $1 FOR UPDATE",
+            [participantId]
+          );
+          const participantRow = partRes.rows[0];
+          if (!participantRow) {
+            throw new TxAbortWithResult2({
+              ok: false,
+              httpStatus: 404,
+              error: "Participante associado n\xE3o encontrado."
+            });
+          }
+          const mRes = await client.query(
+            "SELECT id, title, sequence_order FROM missions WHERE id = $1 LIMIT 1",
+            [missionId]
+          );
+          const missionRow = mRes.rows[0];
+          const txRes = await client.query(
+            `SELECT id, source_type, source_title, points_delta, event_key, mission_id
+             FROM points_transactions
+             WHERE participant_id = $1
+               AND source_completion_id = $2
+               AND points_delta > 0
+               AND source_type IN ('Miss\xE3o', 'QR Code')
+             ORDER BY created_at_ms ASC NULLS LAST, id ASC`,
+            [participantId, input.validationId]
+          );
+          let targetTxs = txRes.rows;
+          if (targetTxs.length === 0) {
+            const isSeqOne = toSafeNumber(missionRow?.sequence_order, 0) === 1;
+            const legacyRes = await client.query(
+              `SELECT id, source_type, source_title, points_delta, event_key, mission_id
+               FROM points_transactions
+               WHERE participant_id = $1
+                 AND mission_id = $2
+                 AND points_delta > 0
+                 AND source_type IN ('Miss\xE3o', 'QR Code')
+               ORDER BY created_at_ms ASC NULLS LAST, id ASC`,
+              [participantId, missionId]
+            );
+            targetTxs = legacyRes.rows.filter((tx) => {
+              const key = String(tx.event_key || "");
+              if (key.startsWith("COMPLETE:") || key.startsWith("SPEED_BONUS:")) return true;
+              if (isSeqOne && (key.startsWith("UNLOCK:") || key.startsWith("UNLOCK_VALIDATED:"))) {
+                return true;
+              }
+              return false;
+            });
+          }
+          let runningBalance = Math.max(0, toSafeNumber(participantRow.points, 0));
+          let totalEffectiveReversed = 0;
+          let reversedCompletionCount = 0;
+          for (const origTx of targetTxs) {
+            const reversalEventKey = `REVERSAL_EVIDENCE:${input.validationId}:${origTx.id}`;
+            const alreadyRevRes = await client.query(
+              "SELECT id FROM points_transactions WHERE event_key = $1 LIMIT 1",
+              [reversalEventKey]
+            );
+            if (alreadyRevRes.rows[0]) continue;
+            const origPoints = Math.max(0, Math.trunc(toSafeNumber(origTx.points_delta, 0)));
+            if (origPoints <= 0) continue;
+            const effectiveDelta = Math.max(-origPoints, -runningBalance);
+            const previousBalance = runningBalance;
+            const newBalance = previousBalance + effectiveDelta;
+            runningBalance = newBalance;
+            if (effectiveDelta < 0) {
+              totalEffectiveReversed += Math.abs(effectiveDelta);
+            }
+            if (String(origTx.event_key || "").startsWith("COMPLETE:")) {
+              reversedCompletionCount = 1;
+            }
+            const revTxId = `tx-rev-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+            await client.query(
+              `INSERT INTO points_transactions (
+                 id, event_id, participant_id, participant_name, source_type, source_title,
+                 points_delta, previous_balance, new_balance, created_at, created_at_ms,
+                 event_key, mission_id, source_completion_id
+               ) VALUES (
+                 $1, 'default', $2, $3, 'Ajuste Administrativo', $4,
+                 $5, $6, $7, $8, $9,
+                 $10, $11, $12
+               )`,
+              [
+                revTxId,
+                participantId,
+                String(participantRow.name),
+                `Estorno de evid\xEAncia irregular (${missionTitle}): ${normalizedRejectionReason}`,
+                effectiveDelta,
+                previousBalance,
+                newBalance,
+                nowBrStr,
+                nowMs,
+                reversalEventKey,
+                origTx.mission_id || missionId,
+                input.validationId
+              ]
+            );
+          }
+          const updatedCompletedCount = Math.max(
+            0,
+            toSafeNumber(participantRow.completed_missions_count, 0) - reversedCompletionCount
+          );
+          await client.query(
+            `UPDATE participants
+             SET points = $1,
+                 completed_missions_count = $2
+             WHERE id = $3`,
+            [runningBalance, updatedCompletedCount, participantId]
+          );
+          await client.query(
+            `UPDATE mission_completions
+             SET status = 'Rejeitada',
+                 rejection_reason = $1,
+                 reviewed_by = $2,
+                 reviewed_at = $3,
+                 reversed_points = $4,
+                 reversed_at = $5
+             WHERE id = $6`,
+            [
+              normalizedRejectionReason,
+              input.adminReviewer,
+              nowIso,
+              totalEffectiveReversed,
+              nowIso,
+              input.validationId
+            ]
+          );
+          await revalidateActiveHomologationsPg(
+            client,
+            `Estorno administrativo de evid\xEAncia irregular (${missionTitle})`,
+            nowMs
+          );
+          return listEnrichedAdminValidationsPg(client);
+        });
+        return { ok: true, httpStatus: 200, data: list };
+      } catch (err) {
+        if (err instanceof TxAbortWithResult2) {
+          return err.result;
+        }
+        throw err;
+      }
+    }
+  };
+}
+
+// server/repositories/evidenceValidation/evidenceValidationRepository.sqlite.ts
+var VALID_EVIDENCE_TYPES3 = [
+  "photo",
+  "print",
+  "video",
+  "photo_or_video",
+  "text",
+  "file",
+  "both"
+];
+function formatNowBr3(nowMs) {
+  return new Date(nowMs).toLocaleString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+function getEnrichedAdminValidationsFromSqlite(targetDb) {
+  const rows = targetDb.prepare(`
+      SELECT mc.*,
+             m.track_id AS track_id,
+             p.image_publicity_consent AS participant_image_consent,
+             p.image_publicity_consent_version AS participant_image_consent_version,
+             CASE
+               WHEN mc.evidence_sha256 IS NOT NULL THEN (
+                 SELECT COUNT(DISTINCT mc2.participant_id)
+                 FROM mission_completions mc2
+                 WHERE mc2.evidence_sha256 = mc.evidence_sha256
+                   AND mc2.mission_id = mc.mission_id
+                   AND mc2.status IN ('Pendente', 'Aprovada')
+               )
+               ELSE 0
+             END AS shared_evidence_count
+      FROM mission_completions mc
+      LEFT JOIN participants p ON p.id = mc.participant_id
+      LEFT JOIN missions m ON m.id = mc.mission_id
+      ORDER BY mc.rowid DESC
+    `).all();
+  const filesMap = getEvidenceFilesForCompletions(
+    rows.map((r) => String(r.id)),
+    targetDb
+  );
+  return rows.map((r) => ({
+    ...mapValidationRow(r, filesMap.get(String(r.id))),
+    sharedEvidenceCount: Number(r.shared_evidence_count || 0),
+    participantImageConsent: Boolean(r.participant_image_consent),
+    participantImageConsentVersion: r.participant_image_consent_version ? String(r.participant_image_consent_version) : null
+  }));
+}
+function createSqliteEvidenceValidationRepository(options = {}) {
+  const targetDb = options.targetDb || db;
+  const missionRepo = createSqliteMissionEngineRepository(targetDb);
+  const notifyPostMutation = (reason) => {
+    if (targetDb === db) {
+      recalculateRankingsInDb();
+    }
+    if (options.onPostMutation) {
+      options.onPostMutation(reason);
+    }
+  };
+  return {
+    driver: "sqlite",
+    async submitEvidenceUpload(input) {
+      const storageDir = input.storageDir || EVIDENCE_STORAGE_DIR;
+      const nowMs = input.nowMs ?? Date.now();
+      const participantRow = targetDb.prepare("SELECT id, name, status FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(input.participantId);
+      if (!participantRow) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o de participante inv\xE1lida ou expirada."
+        };
+      }
+      if (String(participantRow.status) === "Desclassificado") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PARTICIPANT_DISQUALIFIED",
+          error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+        };
+      }
+      const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? AND active = 1 LIMIT 1").get(input.missionId);
+      if (!missionRow) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: "MISSION_NOT_FOUND",
+          error: "Miss\xE3o n\xE3o encontrada ou inativa."
+        };
+      }
+      const availCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+      if (availCheck.blocked) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "MISSION_NOT_AVAILABLE_YET",
+          availableFrom: availCheck.availableFromIso,
+          error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${availCheck.availableFromIso}).`
+        };
+      }
+      if (!Boolean(missionRow.requires_evidence)) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "EVIDENCE_NOT_REQUIRED",
+          error: "Esta miss\xE3o n\xE3o exige o envio de evid\xEAncia por arquivo."
+        };
+      }
+      const requiredEvidenceCount = Math.max(1, Number(missionRow.required_evidence_count || 1));
+      if (requiredEvidenceCount > 1) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "MULTIPLE_EVIDENCE_REQUIRED",
+          error: `Esta miss\xE3o exige o envio de exatamente ${requiredEvidenceCount} imagens na mesma submiss\xE3o.`
+        };
+      }
+      const rawEvType = String(missionRow.evidence_type || "photo").toLowerCase();
+      const requiredType = VALID_EVIDENCE_TYPES3.includes(
+        rawEvType
+      ) ? rawEvType : "photo";
+      if (requiredType === "text") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "TEXT_EVIDENCE_ONLY",
+          error: "Esta miss\xE3o exige resposta em texto pela rota de submiss\xE3o de texto."
+        };
+      }
+      const maxVideoSeconds = missionRow.max_video_seconds !== null && missionRow.max_video_seconds !== void 0 ? Number(missionRow.max_video_seconds) : null;
+      const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
+      let completionPoints = 0;
+      if (isOfficial) {
+        const rawComp = missionRow.completion_points;
+        if (rawComp === null || rawComp === void 0 || !Number.isInteger(Number(rawComp)) || Number(rawComp) <= 0) {
+          return {
+            ok: false,
+            httpStatus: 500,
+            code: "INVALID_CIRCUIT_SCORING",
+            error: `A miss\xE3o oficial "${missionRow.title}" n\xE3o possui completion_points din\xE2mico v\xE1lido no banco.`
+          };
+        }
+        completionPoints = Number(rawComp);
+      } else {
+        completionPoints = Number(missionRow.points || 0);
+      }
+      const fileCheck = validateAndDetectEvidenceFile({
+        buffer: input.buffer,
+        originalName: input.originalName,
+        declaredMimeType: input.declaredMimeType,
+        requiredType,
+        maxVideoSeconds
+      });
+      if (!fileCheck.ok) {
+        return fileCheck;
+      }
+      saveEvidenceFileToDisk(input.buffer, fileCheck.storedName, storageDir);
+      const newId = `val-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const evidenceCode = `EV-${String(nowMs).slice(-6)}`;
+      const nowStr = formatNowBr3(nowMs);
+      const description = (input.description || "").trim() || `Arquivo enviado: ${fileCheck.safeDisplayName}`;
+      const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+      const allowSharedEvidence = Boolean(missionRow.allow_shared_evidence);
+      const participantName = input.participantName || String(participantRow.name);
+      try {
+        if (isOfficial && Number(missionRow.sequence_order) > 1) {
+          const seqOrder = Number(missionRow.sequence_order);
+          const prevMission = targetDb.prepare(
+            "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND active = 1 LIMIT 1"
+          ).get(missionTrackKey, seqOrder - 1);
+          if (prevMission) {
+            const prevCompleteTx = findActiveTransactionByEventKeys(
+              input.participantId,
+              [
+                `COMPLETE:${input.participantId}:${prevMission.id}`,
+                `COMPLETE:${input.participantId}:${prevMission.id}:POST_SIM_REV`
+              ],
+              targetDb
+            );
+            const prevPm = targetDb.prepare(
+              "SELECT status FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+            ).get(input.participantId, prevMission.id);
+            if (!prevCompleteTx && (!prevPm || prevPm.status !== "Conclu\xEDda")) {
+              deleteEvidenceFileIfExists(fileCheck.storedName, storageDir);
+              return {
+                ok: false,
+                httpStatus: 403,
+                code: "MISSION_LOCKED",
+                error: `Bloqueio sequencial: conclua e aguarde a aprova\xE7\xE3o da Miss\xE3o 0${seqOrder - 1} antes de enviar evid\xEAncias desta miss\xE3o.`
+              };
+            }
+          }
+        }
+        const existingCompleteTx = findActiveTransactionByEventKeys(
+          input.participantId,
+          [
+            `COMPLETE:${input.participantId}:${input.missionId}`,
+            `COMPLETE:${input.participantId}:${input.missionId}:POST_SIM_REV`
+          ],
+          targetDb
+        );
+        const existingPm = targetDb.prepare(
+          "SELECT status, started_at_ms, target_end_at_ms FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+        ).get(input.participantId, input.missionId);
+        const existingSubmission = targetDb.prepare(
+          "SELECT id, status FROM mission_completions WHERE participant_id = ? AND mission_id = ? AND status IN ('Pendente', 'Aprovada') LIMIT 1"
+        ).get(input.participantId, input.missionId);
+        if (existingCompleteTx || existingPm && existingPm.status === "Conclu\xEDda" || existingSubmission) {
+          deleteEvidenceFileIfExists(fileCheck.storedName, storageDir);
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EVIDENCE_ALREADY_SUBMITTED",
+            error: existingSubmission?.status === "Pendente" ? "Voc\xEA j\xE1 enviou uma evid\xEAncia para esta miss\xE3o e ela est\xE1 aguardando valida\xE7\xE3o." : "Esta miss\xE3o j\xE1 foi conclu\xEDda e validada anteriormente."
+          };
+        }
+        const sameParticipantReuse = targetDb.prepare(
+          `SELECT id, mission_id, mission_title
+             FROM mission_completions
+             WHERE evidence_sha256 = ? AND participant_id = ? AND status IN ('Pendente', 'Aprovada')
+             LIMIT 1`
+        ).get(fileCheck.sha256, input.participantId) || targetDb.prepare(
+          `SELECT mc.id, mc.mission_id, mc.mission_title
+               FROM mission_completion_files mcf
+               INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
+               WHERE mcf.sha256 = ? AND mc.participant_id = ? AND mc.status IN ('Pendente', 'Aprovada')
+               LIMIT 1`
+        ).get(fileCheck.sha256, input.participantId);
+        if (sameParticipantReuse) {
+          deleteEvidenceFileIfExists(fileCheck.storedName, storageDir);
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "DUPLICATE_EVIDENCE_FILE",
+            error: `Este arquivo j\xE1 foi utilizado por voc\xEA na miss\xE3o "${sameParticipantReuse.mission_title}". Envie uma evid\xEAncia in\xE9dita.`
+          };
+        }
+        const otherParticipantReuse = targetDb.prepare(
+          `SELECT id, mission_id, mission_title, participant_id
+             FROM mission_completions
+             WHERE evidence_sha256 = ? AND participant_id != ? AND status IN ('Pendente', 'Aprovada')
+             LIMIT 1`
+        ).get(fileCheck.sha256, input.participantId) || targetDb.prepare(
+          `SELECT mc.id, mc.mission_id, mc.mission_title, mc.participant_id
+               FROM mission_completion_files mcf
+               INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
+               WHERE mcf.sha256 = ? AND mc.participant_id != ? AND mc.status IN ('Pendente', 'Aprovada')
+               LIMIT 1`
+        ).get(fileCheck.sha256, input.participantId);
+        if (otherParticipantReuse) {
+          const isAllowedCollectivePhoto = allowSharedEvidence && otherParticipantReuse.mission_id === String(missionRow.id);
+          if (!isAllowedCollectivePhoto) {
+            deleteEvidenceFileIfExists(fileCheck.storedName, storageDir);
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: "DUPLICATE_EVIDENCE_FILE",
+              error: "Este arquivo j\xE1 foi enviado anteriormente em outra submiss\xE3o. Utilize um registro in\xE9dito para esta miss\xE3o."
+            };
+          }
+        }
+        targetDb.prepare(`
+            INSERT INTO mission_completions (
+              id, participant_id, participant_name, mission_id, mission_title,
+              startup_id, startup_name, submitted_at, evidence_description,
+              evidence_code, evidence_file_name, evidence_stored_name,
+              evidence_mime_type, evidence_size_bytes, evidence_sha256,
+              evidence_duration_seconds, points_awarded, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendente')
+          `).run(
+          newId,
+          input.participantId,
+          participantName,
+          String(missionRow.id),
+          String(missionRow.title),
+          String(missionRow.startup_id),
+          String(missionRow.startup_name),
+          nowStr,
+          description,
+          evidenceCode,
+          fileCheck.safeDisplayName,
+          fileCheck.storedName,
+          fileCheck.mimeType,
+          fileCheck.sizeBytes,
+          fileCheck.sha256,
+          fileCheck.durationSeconds,
+          completionPoints
+        );
+        if (isOfficial) {
+          const frozenElapsed = existingPm?.started_at_ms ? Math.max(0, Math.round((nowMs - Number(existingPm.started_at_ms)) / 1e3)) : 0;
+          targetDb.prepare(
+            `UPDATE participant_missions
+               SET status = 'Em andamento', submitted_at_ms = ?, elapsed_seconds = ?
+               WHERE participant_id = ? AND mission_id = ?`
+          ).run(nowMs, frozenElapsed, input.participantId, String(missionRow.id));
+          const seqResult = await missionRepo.completeSequentialMission({
+            participantId: input.participantId,
+            missionId: String(missionRow.id),
+            sourceType: "Miss\xE3o",
+            sourceCompletionId: newId,
+            nowMs
+          });
+          if (!seqResult.ok) {
+            targetDb.prepare("DELETE FROM mission_completions WHERE id = ?").run(newId);
+            deleteEvidenceFileIfExists(fileCheck.storedName, storageDir);
+            return {
+              ok: false,
+              httpStatus: seqResult.httpStatus,
+              code: seqResult.status,
+              error: seqResult.message
+            };
+          }
+          targetDb.prepare("UPDATE mission_completions SET points_awarded = ? WHERE id = ?").run(seqResult.missionPointsAwarded, newId);
+        } else {
+          const extraRes = await missionRepo.completeExtraMission({
+            participantId: input.participantId,
+            missionId: String(missionRow.id),
+            sourceCompletionId: newId,
+            nowMs
+          });
+          if (!extraRes.ok) {
+            targetDb.prepare("DELETE FROM mission_completions WHERE id = ?").run(newId);
+            deleteEvidenceFileIfExists(fileCheck.storedName, storageDir);
+            return {
+              ok: false,
+              httpStatus: extraRes.httpStatus,
+              code: extraRes.code || "EXTRA_MISSION_ERROR",
+              error: extraRes.error
+            };
+          }
+          targetDb.prepare("UPDATE mission_completions SET points_awarded = ? WHERE id = ?").run(extraRes.pointsAwarded, newId);
+        }
+      } catch (err) {
+        deleteEvidenceFileIfExists(fileCheck.storedName, storageDir);
+        if (String(err?.message || "").includes("UNIQUE constraint failed")) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EVIDENCE_ALREADY_SUBMITTED",
+            error: "Voc\xEA j\xE1 possui uma evid\xEAncia ativa ou aprovada para esta miss\xE3o."
+          };
+        }
+        throw err;
+      }
+      notifyPostMutation("Novo envio de evid\xEAncia com pontua\xE7\xE3o contabilizada");
+      const created = targetDb.prepare("SELECT * FROM mission_completions WHERE id = ?").get(newId);
+      return { ok: true, httpStatus: 201, data: mapValidationRow(created) };
+    },
+    async submitEvidenceBatch(input) {
+      const storageDir = input.storageDir || EVIDENCE_STORAGE_DIR;
+      const nowMs = input.nowMs ?? Date.now();
+      const participantRow = targetDb.prepare("SELECT id, name, status FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(input.participantId);
+      if (!participantRow) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o de participante inv\xE1lida ou expirada."
+        };
+      }
+      if (String(participantRow.status) === "Desclassificado") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PARTICIPANT_DISQUALIFIED",
+          error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+        };
+      }
+      const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? AND active = 1 LIMIT 1").get(input.missionId);
+      if (!missionRow) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: "MISSION_NOT_FOUND",
+          error: "Miss\xE3o n\xE3o encontrada ou inativa."
+        };
+      }
+      const availCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+      if (availCheck.blocked) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "MISSION_NOT_AVAILABLE_YET",
+          availableFrom: availCheck.availableFromIso,
+          error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${availCheck.availableFromIso}).`
+        };
+      }
+      if (!Boolean(missionRow.requires_evidence)) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "EVIDENCE_NOT_REQUIRED",
+          error: "Esta miss\xE3o n\xE3o exige o envio de evid\xEAncia por arquivo."
+        };
+      }
+      const requiredEvidenceCount = Math.max(1, Number(missionRow.required_evidence_count || 1));
+      if (requiredEvidenceCount <= 1) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "SINGLE_EVIDENCE_ONLY",
+          error: "Esta miss\xE3o aceita apenas 1 arquivo de evid\xEAncia pela rota padr\xE3o de envio."
+        };
+      }
+      if (!Array.isArray(input.files) || input.files.length !== requiredEvidenceCount) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_EVIDENCE_COUNT",
+          error: `Esta miss\xE3o exige exatamente ${requiredEvidenceCount} imagens na mesma submiss\xE3o (recebido: ${Array.isArray(input.files) ? input.files.length : 0}).`
+        };
+      }
+      const rawEvType = String(missionRow.evidence_type || "print").toLowerCase();
+      const requiredType = VALID_EVIDENCE_TYPES3.includes(
+        rawEvType
+      ) ? rawEvType : "print";
+      if (requiredType === "text") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "TEXT_EVIDENCE_ONLY",
+          error: "Esta miss\xE3o exige resposta em texto pela rota de submiss\xE3o de texto."
+        };
+      }
+      const maxVideoSeconds = missionRow.max_video_seconds !== null && missionRow.max_video_seconds !== void 0 ? Number(missionRow.max_video_seconds) : null;
+      const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
+      let completionPoints = 0;
+      if (isOfficial) {
+        const rawComp = missionRow.completion_points;
+        if (rawComp === null || rawComp === void 0 || !Number.isInteger(Number(rawComp)) || Number(rawComp) <= 0) {
+          return {
+            ok: false,
+            httpStatus: 500,
+            code: "INVALID_CIRCUIT_SCORING",
+            error: `A miss\xE3o oficial "${missionRow.title}" n\xE3o possui completion_points din\xE2mico v\xE1lido no banco.`
+          };
+        }
+        completionPoints = Number(rawComp);
+      } else {
+        completionPoints = Number(missionRow.points || 0);
+      }
+      const validatedFiles = [];
+      const seenBatchHashes = /* @__PURE__ */ new Set();
+      for (let i = 0; i < input.files.length; i += 1) {
+        const item = input.files[i];
+        const check = validateAndDetectEvidenceFile({
+          buffer: item.buffer,
+          originalName: item.originalName,
+          declaredMimeType: item.declaredMimeType,
+          requiredType,
+          maxVideoSeconds
+        });
+        if (!check.ok) {
+          return {
+            ok: false,
+            httpStatus: check.httpStatus,
+            code: check.code,
+            error: `Imagem ${i + 1}: ${check.error}`
+          };
+        }
+        if (seenBatchHashes.has(check.sha256)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "DUPLICATE_EVIDENCE_FILE_IN_BATCH",
+            error: "As imagens enviadas devem ser diferentes entre si. Envie registros distintos no mesmo lote."
+          };
+        }
+        seenBatchHashes.add(check.sha256);
+        validatedFiles.push({
+          buffer: item.buffer,
+          safeDisplayName: check.safeDisplayName,
+          storedName: check.storedName,
+          mimeType: check.mimeType,
+          sizeBytes: check.sizeBytes,
+          sha256: check.sha256,
+          durationSeconds: check.durationSeconds
+        });
+      }
+      const writtenStoredNames = [];
+      const cleanupWrittenFiles = () => {
+        for (const storedName of writtenStoredNames) {
+          deleteEvidenceFileIfExists(storedName, storageDir);
+        }
+      };
+      try {
+        for (const vf of validatedFiles) {
+          saveEvidenceFileToDisk(vf.buffer, vf.storedName, storageDir);
+          writtenStoredNames.push(vf.storedName);
+        }
+      } catch (writeErr) {
+        cleanupWrittenFiles();
+        return {
+          ok: false,
+          httpStatus: 500,
+          code: "STORAGE_WRITE_ERROR",
+          error: `Falha ao armazenar os arquivos de evid\xEAncia: ${writeErr?.message || "erro de escrita"}.`
+        };
+      }
+      const newId = `val-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const evidenceCode = `EV-${String(nowMs).slice(-6)}`;
+      const nowIso = new Date(nowMs).toISOString();
+      const nowStr = formatNowBr3(nowMs);
+      const firstFile = validatedFiles[0];
+      const description = (input.description || "").trim() || `Conjunto com ${validatedFiles.length} imagens enviadas: ${validatedFiles.map((f) => f.safeDisplayName).join(", ")}`;
+      const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+      const allowSharedEvidence = Boolean(missionRow.allow_shared_evidence);
+      const participantName = input.participantName || String(participantRow.name);
+      try {
+        if (isOfficial && Number(missionRow.sequence_order) > 1) {
+          const seqOrder = Number(missionRow.sequence_order);
+          const prevMission = targetDb.prepare(
+            "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND active = 1 LIMIT 1"
+          ).get(missionTrackKey, seqOrder - 1);
+          if (prevMission) {
+            const prevCompleteTx = findActiveTransactionByEventKeys(
+              input.participantId,
+              [
+                `COMPLETE:${input.participantId}:${prevMission.id}`,
+                `COMPLETE:${input.participantId}:${prevMission.id}:POST_SIM_REV`
+              ],
+              targetDb
+            );
+            const prevPm = targetDb.prepare(
+              "SELECT status FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+            ).get(input.participantId, prevMission.id);
+            if (!prevCompleteTx && (!prevPm || prevPm.status !== "Conclu\xEDda")) {
+              cleanupWrittenFiles();
+              return {
+                ok: false,
+                httpStatus: 403,
+                code: "MISSION_LOCKED",
+                error: `Bloqueio sequencial: conclua a etapa 0${seqOrder - 1} antes de enviar evid\xEAncias desta miss\xE3o.`
+              };
+            }
+          }
+        }
+        const existingCompleteTx = findActiveTransactionByEventKeys(
+          input.participantId,
+          [
+            `COMPLETE:${input.participantId}:${input.missionId}`,
+            `COMPLETE:${input.participantId}:${input.missionId}:POST_SIM_REV`
+          ],
+          targetDb
+        );
+        const existingPm = targetDb.prepare(
+          "SELECT status, started_at_ms, target_end_at_ms FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+        ).get(input.participantId, input.missionId);
+        const existingSubmission = targetDb.prepare(
+          "SELECT id, status FROM mission_completions WHERE participant_id = ? AND mission_id = ? AND status IN ('Pendente', 'Aprovada') LIMIT 1"
+        ).get(input.participantId, input.missionId);
+        if (existingCompleteTx || existingPm && existingPm.status === "Conclu\xEDda" || existingSubmission) {
+          cleanupWrittenFiles();
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EVIDENCE_ALREADY_SUBMITTED",
+            error: existingSubmission?.status === "Pendente" ? "Voc\xEA j\xE1 enviou uma evid\xEAncia para esta miss\xE3o e ela est\xE1 aguardando valida\xE7\xE3o." : "Esta miss\xE3o j\xE1 foi conclu\xEDda e validada anteriormente."
+          };
+        }
+        for (let i = 0; i < validatedFiles.length; i += 1) {
+          const vf = validatedFiles[i];
+          const sameReuse = targetDb.prepare(
+            `SELECT id, mission_title FROM mission_completions
+               WHERE evidence_sha256 = ? AND participant_id = ? AND status IN ('Pendente', 'Aprovada') LIMIT 1`
+          ).get(vf.sha256, input.participantId) || targetDb.prepare(
+            `SELECT mc.id, mc.mission_title FROM mission_completion_files mcf
+                 INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
+                 WHERE mcf.sha256 = ? AND mc.participant_id = ? AND mc.status IN ('Pendente', 'Aprovada') LIMIT 1`
+          ).get(vf.sha256, input.participantId);
+          if (sameReuse) {
+            cleanupWrittenFiles();
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: "DUPLICATE_EVIDENCE_FILE",
+              error: `Imagem ${i + 1}: Este arquivo j\xE1 foi utilizado por voc\xEA na miss\xE3o "${sameReuse.mission_title}". Envie uma evid\xEAncia in\xE9dita.`
+            };
+          }
+          const otherReuse = targetDb.prepare(
+            `SELECT id, mission_id FROM mission_completions
+               WHERE evidence_sha256 = ? AND participant_id != ? AND status IN ('Pendente', 'Aprovada') LIMIT 1`
+          ).get(vf.sha256, input.participantId) || targetDb.prepare(
+            `SELECT mc.id, mc.mission_id FROM mission_completion_files mcf
+                 INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
+                 WHERE mcf.sha256 = ? AND mc.participant_id != ? AND mc.status IN ('Pendente', 'Aprovada') LIMIT 1`
+          ).get(vf.sha256, input.participantId);
+          if (otherReuse && !(allowSharedEvidence && otherReuse.mission_id === String(missionRow.id))) {
+            cleanupWrittenFiles();
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: "DUPLICATE_EVIDENCE_FILE",
+              error: `Imagem ${i + 1}: Este arquivo j\xE1 foi enviado anteriormente em outra submiss\xE3o.`
+            };
+          }
+        }
+        targetDb.prepare(`
+            INSERT INTO mission_completions (
+              id, participant_id, participant_name, mission_id, mission_title,
+              startup_id, startup_name, submitted_at, evidence_description,
+              evidence_code, evidence_file_name, evidence_stored_name,
+              evidence_mime_type, evidence_size_bytes, evidence_sha256,
+              evidence_duration_seconds, points_awarded, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendente')
+          `).run(
+          newId,
+          input.participantId,
+          participantName,
+          String(missionRow.id),
+          String(missionRow.title),
+          String(missionRow.startup_id),
+          String(missionRow.startup_name),
+          nowStr,
+          description,
+          evidenceCode,
+          firstFile.safeDisplayName,
+          firstFile.storedName,
+          firstFile.mimeType,
+          firstFile.sizeBytes,
+          firstFile.sha256,
+          firstFile.durationSeconds,
+          completionPoints
+        );
+        for (let idx = 0; idx < validatedFiles.length; idx += 1) {
+          const vf = validatedFiles[idx];
+          const fileId = `evf-${nowMs}-${idx + 1}-${Math.random().toString(36).slice(2, 6)}`;
+          targetDb.prepare(
+            `INSERT INTO mission_completion_files (
+                 id, completion_id, file_order, file_name, stored_name,
+                 mime_type, size_bytes, sha256, duration_seconds, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            fileId,
+            newId,
+            idx + 1,
+            vf.safeDisplayName,
+            vf.storedName,
+            vf.mimeType,
+            vf.sizeBytes,
+            vf.sha256,
+            vf.durationSeconds,
+            nowIso
+          );
+        }
+        if (isOfficial) {
+          const frozenElapsed = existingPm?.started_at_ms ? Math.max(0, Math.round((nowMs - Number(existingPm.started_at_ms)) / 1e3)) : 0;
+          targetDb.prepare(
+            `UPDATE participant_missions
+               SET status = 'Em andamento', submitted_at_ms = ?, elapsed_seconds = ?
+               WHERE participant_id = ? AND mission_id = ?`
+          ).run(nowMs, frozenElapsed, input.participantId, String(missionRow.id));
+          const seqResult = await missionRepo.completeSequentialMission({
+            participantId: input.participantId,
+            missionId: String(missionRow.id),
+            sourceType: "Miss\xE3o",
+            sourceCompletionId: newId,
+            nowMs
+          });
+          if (!seqResult.ok) {
+            targetDb.prepare("DELETE FROM mission_completion_files WHERE completion_id = ?").run(newId);
+            targetDb.prepare("DELETE FROM mission_completions WHERE id = ?").run(newId);
+            cleanupWrittenFiles();
+            return {
+              ok: false,
+              httpStatus: seqResult.httpStatus,
+              code: seqResult.status,
+              error: seqResult.message
+            };
+          }
+          targetDb.prepare("UPDATE mission_completions SET points_awarded = ? WHERE id = ?").run(seqResult.missionPointsAwarded, newId);
+        } else {
+          const extraRes = await missionRepo.completeExtraMission({
+            participantId: input.participantId,
+            missionId: String(missionRow.id),
+            sourceCompletionId: newId,
+            nowMs
+          });
+          if (!extraRes.ok) {
+            targetDb.prepare("DELETE FROM mission_completion_files WHERE completion_id = ?").run(newId);
+            targetDb.prepare("DELETE FROM mission_completions WHERE id = ?").run(newId);
+            cleanupWrittenFiles();
+            return {
+              ok: false,
+              httpStatus: extraRes.httpStatus,
+              code: extraRes.code || "EXTRA_MISSION_ERROR",
+              error: extraRes.error
+            };
+          }
+          targetDb.prepare("UPDATE mission_completions SET points_awarded = ? WHERE id = ?").run(extraRes.pointsAwarded, newId);
+        }
+      } catch (err) {
+        cleanupWrittenFiles();
+        if (String(err?.message || "").includes("UNIQUE constraint failed")) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EVIDENCE_ALREADY_SUBMITTED",
+            error: "Voc\xEA j\xE1 possui uma evid\xEAncia ativa ou aprovada para esta miss\xE3o."
+          };
+        }
+        throw err;
+      }
+      notifyPostMutation("Novo envio em lote de evid\xEAncias com pontua\xE7\xE3o contabilizada");
+      const created = targetDb.prepare("SELECT * FROM mission_completions WHERE id = ?").get(newId);
+      const filesMap = getEvidenceFilesForCompletions([newId], targetDb);
+      return { ok: true, httpStatus: 201, data: mapValidationRow(created, filesMap.get(newId)) };
+    },
+    async listParticipantEvidences(participantId) {
+      const rows = targetDb.prepare("SELECT * FROM mission_completions WHERE participant_id = ? ORDER BY rowid DESC").all(participantId);
+      const filesMap = getEvidenceFilesForCompletions(
+        rows.map((r) => String(r.id)),
+        targetDb
+      );
+      return rows.map((r) => mapValidationRow(r, filesMap.get(String(r.id))));
+    },
+    async getEvidenceFileForDownload(completionId) {
+      const row = targetDb.prepare("SELECT * FROM mission_completions WHERE id = ? LIMIT 1").get(completionId);
+      if (!row || !row.evidence_stored_name) return null;
+      return {
+        completionId: String(row.id),
+        participantId: String(row.participant_id),
+        storedName: String(row.evidence_stored_name),
+        displayFileName: String(row.evidence_file_name || "evidencia"),
+        mimeType: String(row.evidence_mime_type || "application/octet-stream")
+      };
+    },
+    async getEvidenceBatchFileForDownload(completionId, fileId) {
+      const row = targetDb.prepare(
+        `SELECT mcf.id, mcf.completion_id, mcf.file_name, mcf.stored_name, mcf.mime_type,
+                  mc.participant_id
+           FROM mission_completion_files mcf
+           INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
+           WHERE mcf.completion_id = ? AND mcf.id = ?
+           LIMIT 1`
+      ).get(completionId, fileId);
+      if (!row || !row.stored_name) return null;
+      return {
+        completionId: String(row.completion_id),
+        participantId: String(row.participant_id),
+        storedName: String(row.stored_name),
+        displayFileName: String(row.file_name || "evidencia"),
+        mimeType: String(row.mime_type || "application/octet-stream")
+      };
+    },
+    async listAdminValidations() {
+      return getEnrichedAdminValidationsFromSqlite(targetDb);
+    },
+    async submitTextValidation(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const participantRow = targetDb.prepare("SELECT id, name, status FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(input.participantId);
+      if (!participantRow) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o de participante inv\xE1lida."
+        };
+      }
+      if (String(participantRow.status) === "Desclassificado") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PARTICIPANT_DISQUALIFIED",
+          error: "Sua conta foi desclassificada administrativamente e n\xE3o pode mais registrar progresso ou acumular pontos competitivos."
+        };
+      }
+      await missionRepo.ensureParticipantFirstMissionUnlocked(input.participantId, nowMs);
+      const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? AND active = 1 LIMIT 1").get(input.missionId);
+      if (!missionRow) {
+        return { ok: false, httpStatus: 404, error: "Miss\xE3o n\xE3o encontrada ou inativa." };
+      }
+      const availCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
+      if (availCheck.blocked) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "MISSION_NOT_AVAILABLE_YET",
+          availableFrom: availCheck.availableFromIso,
+          error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${availCheck.availableFromIso}).`
+        };
+      }
+      const evType = String(missionRow.evidence_type || "").toLowerCase();
+      if (Boolean(missionRow.requires_evidence) && evType !== "text") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          status: "EVIDENCE_REQUIRED",
+          code: "EVIDENCE_REQUIRED",
+          error: `A miss\xE3o "${missionRow.title}" exige o envio de arquivo de evid\xEAncia pela rota oficial de upload.`
+        };
+      }
+      const rawTextEvidence = String(input.evidenceDescription || "").trim();
+      if (evType === "text" && rawTextEvidence.length < 5) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "TEXT_EVIDENCE_REQUIRED",
+          error: "Escreva uma resposta em texto v\xE1lida (m\xEDnimo de 5 caracteres) para concluir esta miss\xE3o."
+        };
+      }
+      const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
+      const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
+      let completionPoints = 0;
+      if (isOfficial) {
+        const rawComp = missionRow.completion_points;
+        if (rawComp === null || rawComp === void 0 || !Number.isInteger(Number(rawComp)) || Number(rawComp) <= 0) {
+          return {
+            ok: false,
+            httpStatus: 500,
+            code: "INVALID_CIRCUIT_SCORING",
+            error: `A miss\xE3o oficial "${missionRow.title}" n\xE3o possui completion_points din\xE2mico v\xE1lido no banco.`
+          };
+        }
+        completionPoints = Number(rawComp);
+      } else {
+        completionPoints = Number(missionRow.points || 0);
+      }
+      const newId = `val-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const nowStr = formatNowBr3(nowMs);
+      const evidenceDescription = rawTextEvidence || "Registro enviado para valida\xE7\xE3o";
+      const evidenceCode = String(input.evidenceCode || `EV-${String(nowMs).slice(-6)}`).trim();
+      const participantName = input.participantName || String(participantRow.name);
+      if (isOfficial && Number(missionRow.sequence_order) > 1) {
+        const seqOrder = Number(missionRow.sequence_order);
+        const prevMission = targetDb.prepare(
+          "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND active = 1 LIMIT 1"
+        ).get(missionTrackKey, seqOrder - 1);
+        if (prevMission) {
+          const prevCompleteTx = findActiveTransactionByEventKeys(
+            input.participantId,
+            [
+              `COMPLETE:${input.participantId}:${prevMission.id}`,
+              `COMPLETE:${input.participantId}:${prevMission.id}:POST_SIM_REV`
+            ],
+            targetDb
+          );
+          const prevPm = targetDb.prepare(
+            "SELECT status FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+          ).get(input.participantId, prevMission.id);
+          if (!prevCompleteTx && (!prevPm || prevPm.status !== "Conclu\xEDda")) {
+            return {
+              ok: false,
+              httpStatus: 403,
+              code: "MISSION_LOCKED",
+              error: `Bloqueio sequencial: conclua e aguarde a aprova\xE7\xE3o da Miss\xE3o 0${seqOrder - 1} antes de enviar evid\xEAncias desta miss\xE3o.`
+            };
+          }
+        }
+      }
+      const existingCompleteTx = findActiveTransactionByEventKeys(
+        input.participantId,
+        [
+          `COMPLETE:${input.participantId}:${input.missionId}`,
+          `COMPLETE:${input.participantId}:${input.missionId}:POST_SIM_REV`
+        ],
+        targetDb
+      );
+      const existingPm = targetDb.prepare(
+        "SELECT status, started_at_ms, target_end_at_ms FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
+      ).get(input.participantId, input.missionId);
+      const existingSubmission = targetDb.prepare(
+        "SELECT id, status FROM mission_completions WHERE participant_id = ? AND mission_id = ? AND status IN ('Pendente', 'Aprovada') LIMIT 1"
+      ).get(input.participantId, input.missionId);
+      if (existingCompleteTx || existingPm && existingPm.status === "Conclu\xEDda" || existingSubmission) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: "EVIDENCE_ALREADY_SUBMITTED",
+          error: existingSubmission?.status === "Pendente" ? "Voc\xEA j\xE1 possui uma valida\xE7\xE3o pendente para esta miss\xE3o." : "Esta miss\xE3o j\xE1 foi conclu\xEDda e validada anteriormente."
+        };
+      }
+      targetDb.prepare(`
+          INSERT INTO mission_completions (
+            id, participant_id, participant_name, mission_id, mission_title,
+            startup_id, startup_name, submitted_at, evidence_description,
+            evidence_code, points_awarded, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendente')
+        `).run(
+        newId,
+        input.participantId,
+        participantName,
+        String(missionRow.id),
+        String(missionRow.title),
+        String(missionRow.startup_id),
+        String(missionRow.startup_name),
+        nowStr,
+        evidenceDescription,
+        evidenceCode,
+        completionPoints
+      );
+      if (isOfficial) {
+        const frozenElapsed = existingPm?.started_at_ms ? Math.max(0, Math.round((nowMs - Number(existingPm.started_at_ms)) / 1e3)) : 0;
+        targetDb.prepare(
+          `UPDATE participant_missions
+             SET status = 'Em andamento', submitted_at_ms = ?, elapsed_seconds = ?
+             WHERE participant_id = ? AND mission_id = ?`
+        ).run(nowMs, frozenElapsed, input.participantId, String(missionRow.id));
+        const seqResult = await missionRepo.completeSequentialMission({
+          participantId: input.participantId,
+          missionId: String(missionRow.id),
+          sourceType: "Miss\xE3o",
+          sourceCompletionId: newId,
+          nowMs
+        });
+        if (!seqResult.ok) {
+          targetDb.prepare("DELETE FROM mission_completions WHERE id = ?").run(newId);
+          return {
+            ok: false,
+            httpStatus: seqResult.httpStatus,
+            code: seqResult.status,
+            error: seqResult.message
+          };
+        }
+        targetDb.prepare("UPDATE mission_completions SET points_awarded = ? WHERE id = ?").run(seqResult.missionPointsAwarded, newId);
+      } else {
+        const extraRes = await missionRepo.completeExtraMission({
+          participantId: input.participantId,
+          missionId: String(missionRow.id),
+          sourceCompletionId: newId,
+          nowMs
+        });
+        if (!extraRes.ok) {
+          targetDb.prepare("DELETE FROM mission_completions WHERE id = ?").run(newId);
+          return {
+            ok: false,
+            httpStatus: extraRes.httpStatus,
+            code: extraRes.code || "EXTRA_MISSION_ERROR",
+            error: extraRes.error
+          };
+        }
+        targetDb.prepare("UPDATE mission_completions SET points_awarded = ? WHERE id = ?").run(extraRes.pointsAwarded, newId);
+      }
+      notifyPostMutation("Novo envio de evid\xEAncia em texto com pontua\xE7\xE3o contabilizada");
+      const created = targetDb.prepare("SELECT * FROM mission_completions WHERE id = ?").get(newId);
+      return { ok: true, httpStatus: 201, data: mapValidationRow(created) };
+    },
+    async reviewValidation(input) {
+      const normalizedRejectionReason = typeof input.rejectionReason === "string" && input.rejectionReason.trim().length > 0 ? input.rejectionReason.trim().slice(0, 500) : null;
+      if (input.decision !== "Aprovada" && input.decision !== "Rejeitada") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_DECISION",
+          error: 'Decis\xE3o inv\xE1lida. Utilize "Aprovada" ou "Rejeitada".'
+        };
+      }
+      if (input.decision === "Rejeitada" && !normalizedRejectionReason) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "REJECTION_REASON_REQUIRED",
+          error: "Justificativa administrativa obrigat\xF3ria para rejeitar e estornar uma evid\xEAncia."
+        };
+      }
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const nowBrStr = formatNowBr3(nowMs);
+      const row = targetDb.prepare("SELECT * FROM mission_completions WHERE id = ?").get(input.validationId);
+      if (!row) {
+        return { ok: false, httpStatus: 404, error: "Item de valida\xE7\xE3o n\xE3o encontrado" };
+      }
+      const item = mapValidationRow(row);
+      if (input.decision === "Aprovada") {
+        if (item.status === "Aprovada") {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "VALIDATION_ALREADY_APPROVED",
+            error: "Esta evid\xEAncia j\xE1 foi conferida e aprovada anteriormente."
+          };
+        }
+        if (item.status === "Rejeitada") {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "VALIDATION_ALREADY_REJECTED",
+            error: "Esta evid\xEAncia j\xE1 foi rejeitada e estornada e n\xE3o pode ser aprovada."
+          };
+        }
+        const claimResult = targetDb.prepare(
+          `UPDATE mission_completions
+             SET status = 'Aprovada', reviewed_by = ?, reviewed_at = ?
+             WHERE id = ? AND status = 'Pendente'`
+        ).run(input.adminReviewer, nowIso, input.validationId);
+        if (Number(claimResult.changes) === 0) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "VALIDATION_ALREADY_REVIEWED",
+            error: "Este item de confer\xEAncia j\xE1 foi revisado anteriormente."
+          };
+        }
+        if (options.onPostMutation) {
+          options.onPostMutation(`Confer\xEAncia administrativa aprovada (${item.missionTitle})`);
+        }
+        return { ok: true, httpStatus: 200, data: getEnrichedAdminValidationsFromSqlite(targetDb) };
+      }
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        const lockedRow = targetDb.prepare("SELECT * FROM mission_completions WHERE id = ? LIMIT 1").get(input.validationId);
+        if (!lockedRow) {
+          targetDb.exec("ROLLBACK;");
+          return { ok: false, httpStatus: 404, error: "Item de valida\xE7\xE3o n\xE3o encontrado." };
+        }
+        if (String(lockedRow.status) === "Rejeitada" || lockedRow.reversed_at) {
+          targetDb.exec("ROLLBACK;");
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "VALIDATION_ALREADY_REJECTED",
+            error: "Esta evid\xEAncia j\xE1 foi rejeitada e estornada anteriormente."
+          };
+        }
+        const participantRow = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(item.participantId);
+        if (!participantRow) {
+          targetDb.exec("ROLLBACK;");
+          return { ok: false, httpStatus: 404, error: "Participante associado n\xE3o encontrado." };
+        }
+        const missionRow = targetDb.prepare("SELECT id, title, sequence_order FROM missions WHERE id = ? LIMIT 1").get(item.missionId);
+        let targetTxs = targetDb.prepare(
+          `SELECT id, source_type, source_title, points_delta, event_key, mission_id
+             FROM points_transactions
+             WHERE participant_id = ?
+               AND source_completion_id = ?
+               AND points_delta > 0
+               AND source_type IN ('Miss\xE3o', 'QR Code')
+             ORDER BY rowid ASC`
+        ).all(item.participantId, input.validationId);
+        if (targetTxs.length === 0) {
+          const isSeqOne = missionRow?.sequence_order === 1;
+          const legacyCandidates = targetDb.prepare(
+            `SELECT id, source_type, source_title, points_delta, event_key, mission_id
+               FROM points_transactions
+               WHERE participant_id = ?
+                 AND mission_id = ?
+                 AND points_delta > 0
+                 AND source_type IN ('Miss\xE3o', 'QR Code')
+               ORDER BY rowid ASC`
+          ).all(item.participantId, item.missionId);
+          targetTxs = legacyCandidates.filter((tx) => {
+            const key = String(tx.event_key || "");
+            if (key.startsWith("COMPLETE:") || key.startsWith("SPEED_BONUS:")) return true;
+            if (isSeqOne && (key.startsWith("UNLOCK:") || key.startsWith("UNLOCK_VALIDATED:"))) {
+              return true;
+            }
+            return false;
+          });
+        }
+        let runningBalance = Math.max(0, Number(participantRow.points || 0));
+        let totalEffectiveReversed = 0;
+        let reversedCompletionCount = 0;
+        for (const origTx of targetTxs) {
+          const reversalEventKey = `REVERSAL_EVIDENCE:${input.validationId}:${origTx.id}`;
+          const alreadyReversed = targetDb.prepare("SELECT id FROM points_transactions WHERE event_key = ? LIMIT 1").get(reversalEventKey);
+          if (alreadyReversed) continue;
+          const origPoints = Math.max(0, Math.trunc(Number(origTx.points_delta || 0)));
+          if (origPoints <= 0) continue;
+          const effectiveDelta = Math.max(-origPoints, -runningBalance);
+          const previousBalance = runningBalance;
+          const newBalance = previousBalance + effectiveDelta;
+          runningBalance = newBalance;
+          if (effectiveDelta < 0) {
+            totalEffectiveReversed += Math.abs(effectiveDelta);
+          }
+          if (String(origTx.event_key || "").startsWith("COMPLETE:")) {
+            reversedCompletionCount = 1;
+          }
+          const revTxId = `tx-rev-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+          targetDb.prepare(
+            `INSERT INTO points_transactions (
+                 id, participant_id, participant_name, source_type, source_title,
+                 points_delta, previous_balance, new_balance, created_at, created_at_ms,
+                 event_key, mission_id, source_completion_id
+               ) VALUES (?, ?, ?, 'Ajuste Administrativo', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            revTxId,
+            item.participantId,
+            String(participantRow.name),
+            `Estorno de evid\xEAncia irregular (${item.missionTitle}): ${normalizedRejectionReason}`,
+            effectiveDelta,
+            previousBalance,
+            newBalance,
+            nowBrStr,
+            nowMs,
+            reversalEventKey,
+            origTx.mission_id || item.missionId,
+            input.validationId
+          );
+        }
+        const updatedCompletedCount = Math.max(
+          0,
+          Number(participantRow.completed_missions_count || 0) - reversedCompletionCount
+        );
+        targetDb.prepare("UPDATE participants SET points = ?, completed_missions_count = ? WHERE id = ?").run(runningBalance, updatedCompletedCount, item.participantId);
+        targetDb.prepare(
+          `UPDATE mission_completions
+             SET status = 'Rejeitada',
+                 rejection_reason = ?,
+                 reviewed_by = ?,
+                 reviewed_at = ?,
+                 reversed_points = ?,
+                 reversed_at = ?
+             WHERE id = ?`
+        ).run(
+          normalizedRejectionReason,
+          input.adminReviewer,
+          nowIso,
+          totalEffectiveReversed,
+          nowIso,
+          input.validationId
+        );
+        targetDb.exec("COMMIT;");
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+      notifyPostMutation(`Estorno administrativo de evid\xEAncia irregular (${item.missionTitle})`);
+      return { ok: true, httpStatus: 200, data: getEnrichedAdminValidationsFromSqlite(targetDb) };
+    }
+  };
+}
+
+// server/repositories/evidenceValidation/evidenceValidationRepository.ts
+var cachedSqliteRepo4 = null;
+var cachedPgRepo4 = null;
+function getEvidenceValidationRepository(env = process.env, sqliteOptions) {
+  const driver = resolveDbDriver(env);
+  if (driver === "postgres") {
+    if (!cachedPgRepo4) {
+      cachedPgRepo4 = createPgEvidenceValidationRepository(getPgPool(env));
+    }
+    return cachedPgRepo4;
+  }
+  if (sqliteOptions) {
+    return createSqliteEvidenceValidationRepository(sqliteOptions);
+  }
+  if (!cachedSqliteRepo4) {
+    cachedSqliteRepo4 = createSqliteEvidenceValidationRepository();
+  }
+  return cachedSqliteRepo4;
+}
+
+// server/repositories/rankingHomologation/rankingHomologationRepository.sqlite.ts
+import crypto4 from "node:crypto";
+function computeSqliteHomologationSnapshot(targetDb, scope, eventDate) {
+  if (scope === "GERAL") {
+    const ranking = targetDb.prepare(
+      `SELECT id, name, nickname, points, ranking_position, completed_missions_count
+           FROM participants
+           WHERE UPPER(role) = 'PARTICIPANT' AND status = 'Ativo'
+           ORDER BY points DESC, completed_missions_count DESC, id ASC`
+    ).all().map((row, idx) => ({
+      participantId: row.id,
+      participantName: row.name,
+      points: Number(row.points || 0),
+      position: idx + 1
+    }));
+    const leader2 = ranking[0] || null;
+    const leaderEvidences = leader2 ? targetDb.prepare(
+      `SELECT id, mission_id, status, points_awarded, reversed_points
+               FROM mission_completions
+               WHERE participant_id = ?
+               ORDER BY id ASC`
+    ).all(leader2.participantId) : [];
+    const evidenceSummary2 = {
+      total: leaderEvidences.length,
+      approved: leaderEvidences.filter((e) => e.status === "Aprovada").length,
+      pending: leaderEvidences.filter((e) => e.status === "Pendente").length,
+      rejected: leaderEvidences.filter((e) => e.status === "Rejeitada").length
+    };
+    const canonicalPayload2 = {
+      scope: "GERAL",
+      eventDate: null,
+      leader: leader2,
+      topThree: ranking.slice(0, 3),
+      leaderEvidences: leaderEvidences.map((e) => ({
+        id: e.id,
+        missionId: e.mission_id,
+        status: e.status,
+        pointsAwarded: Number(e.points_awarded || 0),
+        reversedPoints: Number(e.reversed_points || 0)
+      }))
+    };
+    const dataFingerprint2 = crypto4.createHash("sha256").update(JSON.stringify(canonicalPayload2)).digest("hex");
+    return {
+      scope: "GERAL",
+      eventDate: null,
+      leader: leader2,
+      evidenceSummary: evidenceSummary2,
+      dataFingerprint: dataFingerprint2
+    };
+  }
+  const dayConfig = DAILY_AWARD_DAYS.find((d) => d.eventDate === eventDate);
+  if (!dayConfig) {
+    return {
+      scope: "DIARIO",
+      eventDate,
+      leader: null,
+      evidenceSummary: { total: 0, approved: 0, pending: 0, rejected: 0 },
+      dataFingerprint: crypto4.createHash("sha256").update(JSON.stringify({ scope: "DIARIO", eventDate, leader: null })).digest("hex")
+    };
+  }
+  const liveDayRanking = computeLiveDailyRanking(targetDb, dayConfig);
+  const topEntry = liveDayRanking[0] || null;
+  let leader = null;
+  if (topEntry) {
+    const pRow = targetDb.prepare("SELECT name FROM participants WHERE id = ? LIMIT 1").get(topEntry.participantId);
+    leader = {
+      participantId: topEntry.participantId,
+      participantName: pRow?.name || topEntry.displayName,
+      points: topEntry.dailyPoints,
+      position: topEntry.position,
+      lastMissionCompletedAtMs: topEntry.lastMissionCompletedAtMs
+    };
+  }
+  const dayMissionIds = leader ? targetDb.prepare(
+    `SELECT DISTINCT mission_id
+             FROM points_transactions
+             WHERE participant_id = ?
+               AND mission_id IS NOT NULL
+               AND created_at_ms IS NOT NULL
+               AND created_at_ms >= ?
+               AND created_at_ms < ?`
+  ).all(leader.participantId, dayConfig.dayStartMs, dayConfig.scheduledCloseAtMs).map((r) => r.mission_id) : [];
+  const leaderDayEvidences = leader && dayMissionIds.length > 0 ? targetDb.prepare(
+    `SELECT id, mission_id, status, points_awarded, reversed_points
+               FROM mission_completions
+               WHERE participant_id = ?
+                 AND mission_id IN (${dayMissionIds.map(() => "?").join(",")})
+               ORDER BY id ASC`
+  ).all(leader.participantId, ...dayMissionIds) : [];
+  const evidenceSummary = {
+    total: leaderDayEvidences.length,
+    approved: leaderDayEvidences.filter((e) => e.status === "Aprovada").length,
+    pending: leaderDayEvidences.filter((e) => e.status === "Pendente").length,
+    rejected: leaderDayEvidences.filter((e) => e.status === "Rejeitada").length
+  };
+  const canonicalPayload = {
+    scope: "DIARIO",
+    eventDate: dayConfig.eventDate,
+    leader,
+    topThree: liveDayRanking.slice(0, 3).map((e) => ({
+      participantId: e.participantId,
+      dailyPoints: e.dailyPoints,
+      position: e.position,
+      lastMissionCompletedAtMs: e.lastMissionCompletedAtMs
+    })),
+    leaderEvidences: leaderDayEvidences.map((e) => ({
+      id: e.id,
+      missionId: e.mission_id,
+      status: e.status,
+      pointsAwarded: Number(e.points_awarded || 0),
+      reversedPoints: Number(e.reversed_points || 0)
+    }))
+  };
+  const dataFingerprint = crypto4.createHash("sha256").update(JSON.stringify(canonicalPayload)).digest("hex");
+  return {
+    scope: "DIARIO",
+    eventDate: dayConfig.eventDate,
+    leader,
+    evidenceSummary,
+    dataFingerprint
+  };
+}
+function revalidateSqliteHomologations(targetDb, triggerReason) {
+  const activeRows = targetDb.prepare("SELECT * FROM winner_homologations WHERE status = 'Homologado'").all();
+  if (activeRows.length === 0) return 0;
+  let invalidatedCount = 0;
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  for (const row of activeRows) {
+    const scope = String(row.scope);
+    const eventDate = row.event_date ? String(row.event_date) : null;
+    const savedFingerprint = String(row.data_fingerprint || "");
+    const currentSnapshot = computeSqliteHomologationSnapshot(targetDb, scope, eventDate);
+    if (currentSnapshot.dataFingerprint !== savedFingerprint) {
+      targetDb.prepare(
+        `UPDATE winner_homologations
+           SET status = 'Invalidado',
+               invalidated_reason = ?,
+               invalidated_at = ?
+           WHERE id = ? AND status = 'Homologado'`
+      ).run(triggerReason, nowIso, String(row.id));
+      invalidatedCount += 1;
+    }
+  }
+  return invalidatedCount;
+}
+function createSqliteRankingHomologationRepository(targetDb = db) {
+  const missionRepo = createSqliteMissionEngineRepository(targetDb);
+  return {
+    driver: "sqlite",
+    async getPublicRanking(currentUserId) {
+      return getPublicRankingFromDb(currentUserId);
+    },
+    async listTransactions() {
+      const rows = targetDb.prepare("SELECT * FROM points_transactions ORDER BY rowid DESC").all();
+      return rows.map(mapTransactionRow);
+    },
+    async getParticipantReservation(participantId) {
+      const targetRow = targetDb.prepare("SELECT id FROM participants WHERE id = ? LIMIT 1").get(participantId);
+      if (!targetRow) {
+        return { ok: false, httpStatus: 404, error: "Participante n\xE3o encontrado." };
+      }
+      ensureParticipantFirstMissionUnlockedInDb(participantId);
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: calculateParticipantReservedPoints(participantId)
+      };
+    },
+    async adjustParticipantPoints(input) {
+      const targetRow = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(input.participantId);
+      if (!targetRow) {
+        return { ok: false, httpStatus: 404, error: "Participante n\xE3o encontrado." };
+      }
+      const currentPoints = Number(targetRow.points || 0);
+      const numericDelta = Math.trunc(Number(input.pointsDelta) || 0);
+      if (numericDelta === 0) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "Informe um delta de pontua\xE7\xE3o diferente de zero."
+        };
+      }
+      if (numericDelta > 0) {
+        ensureParticipantFirstMissionUnlockedInDb(input.participantId);
+        const reservation = calculateParticipantReservedPoints(input.participantId);
+        if (currentPoints >= MAX_PARTICIPANT_POINTS) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: "MAX_POINTS_LIMIT_REACHED",
+            error: `Limite global atingido: o participante j\xE1 possui ${MAX_PARTICIPANT_POINTS} pontos (pontua\xE7\xE3o m\xE1xima permitida).`,
+            extra: {
+              currentPoints,
+              maxPoints: MAX_PARTICIPANT_POINTS,
+              reservation
+            }
+          };
+        }
+        if (numericDelta > reservation.freeMargin) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: "POINTS_RESERVED_FOR_MISSIONS",
+            error: `Ajuste administrativo positivo bloqueado: existem ${reservation.totalReservedPoints} pontos reservados para as miss\xF5es e b\xF4nus de velocidade planejados. Saldo livre dispon\xEDvel para ajustes: ${reservation.freeMargin} ponto(s) (m\xE1ximo permitido: +${reservation.freeMargin}).`,
+            extra: {
+              currentPoints,
+              totalReservedPoints: reservation.totalReservedPoints,
+              freeMargin: reservation.freeMargin,
+              requestedDelta: numericDelta,
+              maxPoints: MAX_PARTICIPANT_POINTS,
+              reservation
+            }
+          };
+        }
+      }
+      if (numericDelta < 0 && currentPoints <= 0) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "MIN_POINTS_LIMIT_REACHED",
+          error: "O participante j\xE1 possui 0 pontos. Ajustes negativos n\xE3o podem reduzir o saldo abaixo de zero."
+        };
+      }
+      await missionRepo.creditPoints({
+        participantId: input.participantId,
+        pointsDelta: numericDelta,
+        sourceType: "Ajuste Administrativo",
+        sourceTitle: input.reason || "Ajuste manual de auditoria",
+        nowMs: input.nowMs
+      });
+      revalidateSqliteHomologations(targetDb, "Ajuste administrativo manual de pontua\xE7\xE3o");
+      const transactions = targetDb.prepare("SELECT * FROM points_transactions ORDER BY rowid DESC").all().map(mapTransactionRow);
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          publicRanking: getPublicRankingFromDb(),
+          transactions,
+          reservation: calculateParticipantReservedPoints(input.participantId)
+        }
+      };
+    },
+    async ensureDailyRankingsClosedUpTo(nowMs) {
+      return ensureDailyRankingsClosedUpTo(targetDb, nowMs);
+    },
+    async getDailyRankings(options) {
+      return getDailyRankingsFromDb(targetDb, options);
+    },
+    async disqualifyParticipant(input) {
+      const normalizedReason = typeof input.reason === "string" ? input.reason.trim().slice(0, 500) : "";
+      if (normalizedReason.length < 5) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "DISQUALIFICATION_REASON_REQUIRED",
+          error: "Informe uma justificativa administrativa obrigat\xF3ria (m\xEDnimo de 5 caracteres) para desclassifica\xE7\xE3o."
+        };
+      }
+      if (input.confirmed !== true) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "DISQUALIFICATION_CONFIRMATION_REQUIRED",
+          error: "A desclassifica\xE7\xE3o exige confirma\xE7\xE3o administrativa expl\xEDcita."
+        };
+      }
+      const targetRow = targetDb.prepare("SELECT * FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(input.participantId);
+      if (!targetRow) {
+        return { ok: false, httpStatus: 404, error: "Participante n\xE3o encontrado." };
+      }
+      if (String(targetRow.status) === "Desclassificado") {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: "ALREADY_DISQUALIFIED",
+          error: "Este participante j\xE1 est\xE1 desclassificado."
+        };
+      }
+      const nowIso = new Date(input.nowMs ?? Date.now()).toISOString();
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        targetDb.prepare(
+          `UPDATE participants
+             SET status = 'Desclassificado',
+                 disqualified_at = ?,
+                 disqualified_by = ?,
+                 disqualification_reason = ?
+             WHERE id = ? AND UPPER(role) = 'PARTICIPANT'`
+        ).run(nowIso, input.adminActor, normalizedReason, input.participantId);
+        targetDb.exec("COMMIT;");
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+      if (targetDb === db) {
+        recalculateRankingsInDb();
+      }
+      revalidateSqliteHomologations(
+        targetDb,
+        `Desclassifica\xE7\xE3o administrativa de ${String(targetRow.name)}`
+      );
+      const updatedRow = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(input.participantId);
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          ok: true,
+          participant: mapParticipantRow(updatedRow),
+          publicRanking: getPublicRankingFromDb(),
+          dailyRankings: getDailyRankingsFromDb(targetDb)
+        }
+      };
+    },
+    async listHomologationsWithSnapshots() {
+      const rows = targetDb.prepare("SELECT * FROM winner_homologations ORDER BY homologated_at_ms DESC").all().map(mapHomologationRow);
+      const generalSnapshot = computeSqliteHomologationSnapshot(targetDb, "GERAL", null);
+      const dailySnapshots = DAILY_AWARD_DAYS.map((day) => ({
+        ...computeSqliteHomologationSnapshot(targetDb, "DIARIO", day.eventDate),
+        eventDate: day.eventDate,
+        dayLabel: day.dayLabel
+      }));
+      return {
+        homologations: rows,
+        snapshots: {
+          general: generalSnapshot,
+          daily: dailySnapshots
+        }
+      };
+    },
+    async createHomologation(input) {
+      if (input.scope !== "GERAL" && input.scope !== "DIARIO") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_HOMOLOGATION_SCOPE",
+          error: 'Escopo inv\xE1lido. Utilize "GERAL" ou "DIARIO".'
+        };
+      }
+      const normalizedEventDate = input.scope === "DIARIO" && typeof input.eventDate === "string" ? input.eventDate.trim() : null;
+      if (input.scope === "DIARIO" && !DAILY_AWARD_DAYS.some((d) => d.eventDate === normalizedEventDate)) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_EVENT_DATE",
+          error: "Data do ranking di\xE1rio inv\xE1lida ou n\xE3o cadastrada no evento."
+        };
+      }
+      if (input.conferenceCompleted !== true) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "CONFERENCE_CONFIRMATION_REQUIRED",
+          error: "\xC9 obrigat\xF3rio confirmar que a confer\xEAncia das evid\xEAncias foi conclu\xEDda antes de homologar."
+        };
+      }
+      if (targetDb === db) {
+        recalculateRankingsInDb();
+      }
+      const snapshot = computeSqliteHomologationSnapshot(
+        targetDb,
+        input.scope,
+        normalizedEventDate
+      );
+      if (!snapshot.leader) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "NO_ELIGIBLE_LEADER",
+          error: "N\xE3o h\xE1 participante eleg\xEDvel em 1\xBA lugar para homologa\xE7\xE3o neste ranking."
+        };
+      }
+      if (input.participantId && input.participantId !== snapshot.leader.participantId) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: "LEADER_CHANGED",
+          error: "A classifica\xE7\xE3o mudou durante a confer\xEAncia: o participante informado n\xE3o \xE9 mais o atual 1\xBA colocado eleg\xEDvel. Atualize e confira o novo l\xEDder.",
+          extra: { currentLeader: snapshot.leader }
+        };
+      }
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const newId = `hom-${input.scope.toLowerCase()}-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        if (input.scope === "GERAL") {
+          targetDb.prepare(
+            `UPDATE winner_homologations
+               SET status = 'Invalidado',
+                   invalidated_reason = COALESCE(invalidated_reason, 'Substitu\xEDda por nova homologa\xE7\xE3o administrativa'),
+                   invalidated_at = COALESCE(invalidated_at, ?)
+               WHERE scope = 'GERAL' AND status = 'Homologado'`
+          ).run(nowIso);
+        } else {
+          targetDb.prepare(
+            `UPDATE winner_homologations
+               SET status = 'Invalidado',
+                   invalidated_reason = COALESCE(invalidated_reason, 'Substitu\xEDda por nova homologa\xE7\xE3o administrativa'),
+                   invalidated_at = COALESCE(invalidated_at, ?)
+               WHERE scope = 'DIARIO' AND event_date = ? AND status = 'Homologado'`
+          ).run(nowIso, normalizedEventDate);
+        }
+        targetDb.prepare(
+          `INSERT INTO winner_homologations (
+               id, scope, event_date, participant_id, participant_name, points, ranking_position,
+               evidence_summary_json, data_fingerprint, homologated_by, homologated_at, homologated_at_ms, status
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Homologado')`
+        ).run(
+          newId,
+          input.scope,
+          normalizedEventDate,
+          snapshot.leader.participantId,
+          snapshot.leader.participantName,
+          snapshot.leader.points,
+          snapshot.leader.position,
+          JSON.stringify(snapshot.evidenceSummary),
+          snapshot.dataFingerprint,
+          input.adminActor,
+          nowIso,
+          nowMs
+        );
+        targetDb.exec("COMMIT;");
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        throw err;
+      }
+      const createdRow = targetDb.prepare("SELECT * FROM winner_homologations WHERE id = ? LIMIT 1").get(newId);
+      const allRows = targetDb.prepare("SELECT * FROM winner_homologations ORDER BY homologated_at_ms DESC").all().map(mapHomologationRow);
+      return {
+        ok: true,
+        httpStatus: 201,
+        data: {
+          ok: true,
+          homologation: mapHomologationRow(createdRow),
+          homologations: allRows
+        }
+      };
+    },
+    async revalidateActiveHomologations(triggerReason) {
+      return revalidateSqliteHomologations(targetDb, triggerReason);
+    },
+    async getAdminMetrics(nowMs) {
+      return getAdminMetricsFromDb(targetDb, nowMs);
+    }
+  };
+}
+
+// server/repositories/rankingHomologation/rankingHomologationRepository.ts
+var cachedSqliteRepo5 = null;
+var cachedPgRepo5 = null;
+function getRankingHomologationRepository(env = process.env) {
+  const driver = resolveDbDriver(env);
+  if (driver === "postgres") {
+    if (!cachedPgRepo5) {
+      cachedPgRepo5 = createPgRankingHomologationRepository(getPgPool(env));
+    }
+    return cachedPgRepo5;
+  }
+  if (!cachedSqliteRepo5) {
+    cachedSqliteRepo5 = createSqliteRankingHomologationRepository();
+  }
+  return cachedSqliteRepo5;
+}
+
+// server/repositories/participantsBootstrap/participantsBootstrapRepository.pg.ts
+import crypto5 from "node:crypto";
+
+// server/domain/participantValidation.ts
+var EMAIL_VALIDATION_REGEX2 = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+var MIN_PASSWORD_LENGTH2 = 6;
+var CURRENT_PRIVACY_NOTICE_VERSION2 = "v1-2026-11";
+var CURRENT_IMAGE_CONSENT_VERSION = "v2-2026-11";
+var CURRENT_IMAGE_CONSENT_TEXT = "Autorizo, de forma livre, opcional e revog\xE1vel a qualquer momento (LGPD, Art. 7\xBA, I), a divulga\xE7\xE3o institucional de fotos e v\xEDdeos registrados durante o Desafio Global Summit 2026 nos canais oficiais do evento e das startups participantes (Ex Devedor, Sign e Editora Escreva). As evid\xEAncias enviadas para valida\xE7\xE3o de miss\xF5es permanecem privadas e minha participa\xE7\xE3o ou pontua\xE7\xE3o n\xE3o dependem desta autoriza\xE7\xE3o.";
+function computeInitialsFromName(name) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "PS";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+function validatePrivacyNoticeAcceptance2(params) {
+  if (params.privacyNoticeAccepted !== true) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      code: "PRIVACY_NOTICE_REQUIRED",
+      error: "Para concluir o cadastro, \xE9 obrigat\xF3rio confirmar a ci\xEAncia do Aviso de Privacidade do evento."
+    };
+  }
+  const rawVer = typeof params.privacyNoticeVersion === "string" ? params.privacyNoticeVersion.trim() : "";
+  return {
+    ok: true,
+    version: rawVer || CURRENT_PRIVACY_NOTICE_VERSION2,
+    acceptedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function normalizeAndValidateBrazilianPhone(raw) {
+  const rawStr = typeof raw === "string" || typeof raw === "number" ? String(raw) : "";
+  let digits = rawStr.replace(/\D/g, "");
+  if ((digits.length === 12 || digits.length === 13) && digits.startsWith("55")) {
+    digits = digits.slice(2);
+  }
+  if (!digits) {
+    return {
+      ok: false,
+      code: "PHONE_REQUIRED",
+      error: "Informe um n\xFAmero de telefone/WhatsApp v\xE1lido com DDD."
+    };
+  }
+  if (digits.length !== 10 && digits.length !== 11) {
+    return {
+      ok: false,
+      code: "INVALID_PHONE",
+      error: "Telefone inv\xE1lido: informe DDD + n\xFAmero (10 ou 11 d\xEDgitos)."
+    };
+  }
+  const ddd = digits.slice(0, 2);
+  if (!VALID_BRAZILIAN_DDDS.has(ddd)) {
+    return {
+      ok: false,
+      code: "INVALID_PHONE",
+      error: `DDD "${ddd}" inv\xE1lido. Informe um DDD brasileiro v\xE1lido.`
+    };
+  }
+  if (/^(\d)\1+$/.test(digits.slice(2))) {
+    return {
+      ok: false,
+      code: "INVALID_PHONE",
+      error: "N\xFAmero de telefone inv\xE1lido (sequ\xEAncia repetida)."
+    };
+  }
+  if (digits.length === 11 && digits[2] !== "9") {
+    return {
+      ok: false,
+      code: "INVALID_PHONE",
+      error: "Celular com 11 d\xEDgitos deve come\xE7ar com o d\xEDgito 9 ap\xF3s o DDD."
+    };
+  }
+  return { ok: true, normalized: digits };
+}
+
+// server/repositories/participantsBootstrap/participantsBootstrapRepository.pg.ts
+function mapPgParticipantRow5(row, dynamicRank) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    nickname: String(row.nickname),
+    email: String(row.email),
+    phone: row.phone ? String(row.phone) : null,
+    role: normalizeUserRole(row.role),
+    startupId: row.startup_id ? String(row.startup_id) : null,
+    avatar: String(row.avatar),
+    points: toSafeNumber(row.points, 0),
+    rankingPosition: dynamicRank ?? toSafeNumber(row.ranking_position, 0),
+    completedMissionsCount: toSafeNumber(row.completed_missions_count, 0),
+    visitedStartupsIds: parseJsonField(row.visited_startups_json, []),
+    registeredAt: String(row.registered_at),
+    status: row.status,
+    disqualifiedAt: row.disqualified_at ? String(row.disqualified_at) : null,
+    disqualifiedBy: row.disqualified_by ? String(row.disqualified_by) : null,
+    disqualificationReason: row.disqualification_reason ? String(row.disqualification_reason) : null,
+    privacyPreferences: {
+      showNicknameInPublicRanking: toBool(row.show_nickname_in_public_ranking, true),
+      allowActivityNotifications: toBool(row.allow_activity_notifications, true),
+      shareStartupInterests: toBool(row.share_startup_interests, false)
+    },
+    imagePublicityConsent: toBool(row.image_publicity_consent, false),
+    imagePublicityConsentUpdatedAt: row.image_publicity_consent_updated_at ? String(row.image_publicity_consent_updated_at) : null,
+    imagePublicityConsentVersion: row.image_publicity_consent_version ? String(row.image_publicity_consent_version) : null,
+    privacyNoticeAccepted: toBool(row.privacy_notice_accepted, false),
+    privacyNoticeAcceptedAt: row.privacy_notice_accepted_at ? String(row.privacy_notice_accepted_at) : null,
+    privacyNoticeVersion: row.privacy_notice_version ? String(row.privacy_notice_version) : null
+  };
+}
+function mapPgQRCodeRow(row) {
+  return {
+    id: String(row.id),
+    code: String(row.code),
+    label: String(row.label),
+    startupId: String(row.startup_id),
+    startupName: String(row.startup_name),
+    missionId: String(row.mission_id),
+    missionTitle: String(row.mission_title),
+    points: toSafeNumber(row.points, 0),
+    scansCount: toSafeNumber(row.scans_count, 0),
+    active: toBool(row.active, true),
+    createdAt: String(row.created_at)
+  };
+}
+function createPgParticipantsBootstrapRepository(pool, options = {}) {
+  const schemaName = options.schemaName;
+  if (schemaName && !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schemaName)) {
+    throw new Error(`Nome de schema PostgreSQL inv\xE1lido: "${schemaName}"`);
+  }
+  const authRepo = createPgAuthRepository(pool, { schemaName });
+  const catalogRepo = createPgCatalogAdminRepository(pool, { schemaName });
+  const missionRepo = createPgMissionEngineRepository(pool, { schemaName });
+  const evidenceRepo = createPgEvidenceValidationRepository(pool, { schemaName });
+  const rankingRepo = createPgRankingHomologationRepository(pool, { schemaName });
+  async function runTx(fn) {
+    return withPgTransaction(pool, async (client) => {
+      if (schemaName) {
+        await client.query(`SET LOCAL search_path TO "${schemaName}"`);
+      }
+      return fn(client);
+    });
+  }
+  async function runRead(fn) {
+    if (!schemaName) {
+      return fn(pool);
+    }
+    return runTx(fn);
+  }
+  async function listParticipantsPg(client) {
+    const res = await client.query(
+      `SELECT p.*,
+              ROW_NUMBER() OVER (
+                ORDER BY p.points DESC, p.completed_missions_count DESC, p.registered_at ASC
+              ) AS dyn_rank
+       FROM participants p
+       WHERE UPPER(p.role) = 'PARTICIPANT'
+       ORDER BY dyn_rank ASC`
+    );
+    return res.rows.map((r) => mapPgParticipantRow5(r, toSafeNumber(r.dyn_rank, 1)));
+  }
+  async function getParticipantByIdPg(client, userId) {
+    const res = await client.query(
+      `WITH ranked AS (
+         SELECT p.*,
+                ROW_NUMBER() OVER (
+                  ORDER BY p.points DESC, p.completed_missions_count DESC, p.registered_at ASC
+                ) AS dyn_rank
+         FROM participants p
+         WHERE UPPER(p.role) = 'PARTICIPANT'
+       )
+       SELECT r.* FROM ranked r WHERE r.id = $1
+       UNION ALL
+       SELECT p.*, 0 AS dyn_rank FROM participants p WHERE p.id = $1 AND UPPER(p.role) != 'PARTICIPANT'
+       LIMIT 1`,
+      [userId]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return mapPgParticipantRow5(row, toSafeNumber(row.dyn_rank, 0));
+  }
+  return {
+    driver: "postgres",
+    async getHealth() {
+      const hasConfiguredAdmin = await authRepo.hasAdminAccount();
+      return {
+        status: "ok",
+        engine: "PostgreSQL (pg)",
+        driver: "postgres",
+        rbac: "enabled (PARTICIPANT | ADMIN)",
+        hasConfiguredAdmin,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      };
+    },
+    async getBootstrap(session) {
+      const isAdmin = session?.role === "ADMIN";
+      const isParticipantSession = session?.role === "PARTICIPANT";
+      let authenticatedParticipant = null;
+      if (session) {
+        authenticatedParticipant = await runRead(
+          (client) => getParticipantByIdPg(client, session.userId)
+        );
+      }
+      const missions = isAdmin ? await catalogRepo.listAllMissions() : authenticatedParticipant && isParticipantSession ? await missionRepo.getParticipantMissions(authenticatedParticipant.id) : await catalogRepo.listActiveMissions();
+      if (authenticatedParticipant && isParticipantSession) {
+        const refreshed = await runRead(
+          (client) => getParticipantByIdPg(client, authenticatedParticipant.id)
+        );
+        if (refreshed) authenticatedParticipant = refreshed;
+      }
+      const guestParticipant = {
+        id: "",
+        name: "",
+        nickname: "",
+        email: "",
+        phone: "",
+        role: "PARTICIPANT",
+        avatar: "",
+        points: 0,
+        rankingPosition: 0,
+        completedMissionsCount: 0,
+        visitedStartupsIds: [],
+        registeredAt: "",
+        status: "Ativo",
+        privacy: {
+          showNicknameInPublicRanking: true,
+          allowActivityNotifications: false,
+          shareStartupInterests: false
+        }
+      };
+      const participant = authenticatedParticipant || guestParticipant;
+      const startups = await catalogRepo.listStartups(isAdmin);
+      const qrCodes = await runRead(async (client) => {
+        const res = await client.query("SELECT * FROM qr_codes");
+        return res.rows.map(mapPgQRCodeRow);
+      });
+      const publicRanking = await rankingRepo.getPublicRanking(authenticatedParticipant?.id);
+      const dailyRankings = await rankingRepo.getDailyRankings({
+        currentUserId: authenticatedParticipant?.id
+      });
+      const eventSettings = await catalogRepo.getEventSettings();
+      const allParticipants = isAdmin ? await runRead((client) => listParticipantsPg(client)) : [];
+      const validationQueue = isAdmin ? await evidenceRepo.listAdminValidations() : authenticatedParticipant && isParticipantSession ? await evidenceRepo.listParticipantEvidences(authenticatedParticipant.id) : [];
+      const pointsTransactions = isAdmin ? await rankingRepo.listTransactions() : [];
+      const governancePlans = isAdmin ? await catalogRepo.listGovernancePlans() : [];
+      const adminMetrics = isAdmin ? await rankingRepo.getAdminMetrics() : {
+        registeredParticipants: publicRanking.length,
+        activeParticipants: 0,
+        inactiveParticipants: publicRanking.length,
+        startedMissions: 0,
+        completedMissions: 0,
+        expiredMissions: 0,
+        missionCompletionRate: 0,
+        averageCompletionSeconds: null,
+        totalSpeedBonusAwarded: 0,
+        qrCodesScanned: 0,
+        registeredStartups: startups.length,
+        totalPointsDistributed: 0,
+        participationRate: 0,
+        engagementByDay: [],
+        participationByStartup: [],
+        missionPerformance: []
+      };
+      const homPayload = await rankingRepo.listHomologationsWithSnapshots();
+      const hasConfiguredAdmin = await authRepo.hasAdminAccount();
+      return {
+        participant,
+        allParticipants,
+        startups,
+        missions,
+        qrCodes,
+        validationQueue,
+        publicRanking,
+        dailyRankings,
+        homologations: homPayload.homologations,
+        pointsTransactions,
+        eventSettings,
+        governancePlans,
+        adminMetrics,
+        auth: {
+          authenticated: Boolean(session && authenticatedParticipant),
+          role: session && authenticatedParticipant ? session.role : null,
+          userId: session && authenticatedParticipant ? session.userId : null,
+          email: session && authenticatedParticipant ? session.email : null,
+          hasConfiguredAdmin
+        }
+      };
+    },
+    async registerParticipant(input) {
+      if (input.role && String(input.role).toUpperCase() === "ADMIN") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PRIVILEGE_ESCALATION_BLOCKED",
+          error: "Opera\xE7\xE3o bloqueada (HTTP 403): n\xE3o \xE9 permitido atribuir papel ADMIN pelo cadastro de participantes."
+        };
+      }
+      const privacyCheck = validatePrivacyNoticeAcceptance2({
+        privacyNoticeAccepted: input.privacyNoticeAccepted,
+        privacyNoticeVersion: input.privacyNoticeVersion
+      });
+      if (!privacyCheck.ok) {
+        return privacyCheck;
+      }
+      const phoneCheck = normalizeAndValidateBrazilianPhone(input.phone);
+      if (!phoneCheck.ok) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: phoneCheck.code,
+          error: phoneCheck.error
+        };
+      }
+      const eventId = (input.eventId || "default").trim() || "default";
+      const cleanName = (input.name || "Participante Summit").trim();
+      const cleanEmail = (input.email || `visitante.${Date.now()}@summit2026.br`).trim().toLowerCase();
+      const nickname = cleanName.split(/\s+/)[0];
+      const initials = computeInitialsFromName(cleanName);
+      const passwordHash = input.password ? hashPassword(input.password) : hashPassword(crypto5.randomUUID());
+      const newId = `part-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const nowStr = (/* @__PURE__ */ new Date()).toLocaleString("pt-BR", {
+        timeZone: "America/Sao_Paulo",
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+      try {
+        const user = await runTx(async (client) => {
+          const existing = await client.query(
+            "SELECT id FROM participants WHERE event_id = $1 AND LOWER(email) = $2 LIMIT 1",
+            [eventId, cleanEmail]
+          );
+          if (existing.rows[0]) {
+            throw Object.assign(new Error("EMAIL_ALREADY_REGISTERED"), {
+              customResult: {
+                ok: false,
+                httpStatus: 409,
+                code: "EMAIL_ALREADY_REGISTERED",
+                error: "Este e-mail j\xE1 possui cadastro. Fa\xE7a login para acessar sua conta."
+              }
+            });
+          }
+          const inserted = await client.query(
+            `INSERT INTO participants (
+               id, event_id, name, nickname, email, phone, password_hash, role, avatar,
+               points, ranking_position, completed_missions_count, visited_startups_json,
+               registered_at, status, show_nickname_in_public_ranking,
+               allow_activity_notifications, share_startup_interests, is_current_session,
+               privacy_notice_accepted, privacy_notice_accepted_at, privacy_notice_version
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, $7, 'PARTICIPANT', $8,
+               0, 1, 0, '[]'::jsonb,
+               $9, 'Ativo', TRUE,
+               TRUE, FALSE, FALSE,
+               TRUE, $10, $11
+             ) RETURNING *`,
+            [
+              newId,
+              eventId,
+              cleanName,
+              nickname,
+              cleanEmail,
+              phoneCheck.normalized,
+              passwordHash,
+              initials || "PS",
+              nowStr,
+              privacyCheck.acceptedAt,
+              privacyCheck.version
+            ]
+          );
+          return mapPgParticipantRow5(inserted.rows[0]);
+        });
+        await missionRepo.ensureParticipantFirstMissionUnlocked(user.id);
+        const sessionToken = await authRepo.createSession({
+          userId: user.id,
+          email: user.email,
+          role: "PARTICIPANT"
+        });
+        return {
+          ok: true,
+          httpStatus: 201,
+          data: {
+            token: sessionToken.token,
+            expiresAt: sessionToken.expiresAt,
+            user,
+            message: "Cadastro gravado com sucesso no banco de dados PostgreSQL!"
+          }
+        };
+      } catch (err) {
+        if (err?.customResult) {
+          return err.customResult;
+        }
+        if (isPgUniqueViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EMAIL_ALREADY_REGISTERED",
+            error: "Este e-mail j\xE1 possui cadastro. Fa\xE7a login para acessar sua conta."
+          };
+        }
+        throw err;
+      }
+    },
+    async recoverPassword(email) {
+      return {
+        message: `Instru\xE7\xF5es de redefini\xE7\xE3o registradas para ${email} no servidor Express/PostgreSQL.`
+      };
+    },
+    async listParticipants() {
+      return runRead((client) => listParticipantsPg(client));
+    },
+    async getParticipantById(userId) {
+      return runRead((client) => getParticipantByIdPg(client, userId));
+    },
+    async updateParticipantProfile(participantId, rawBody, options2) {
+      if (rawBody.id !== void 0 && String(rawBody.id) !== participantId || rawBody.participantId !== void 0 && String(rawBody.participantId) !== participantId) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "FORBIDDEN_OTHER_PARTICIPANT",
+          error: "Opera\xE7\xE3o bloqueada (HTTP 403): voc\xEA s\xF3 pode atualizar os seus pr\xF3prios dados cadastrais."
+        };
+      }
+      if (!options2?.allowAdminFields && (rawBody.role !== void 0 || rawBody.isAdmin !== void 0 || rawBody.permissions !== void 0 || rawBody.points !== void 0 || rawBody.completedMissionsCount !== void 0 || rawBody.completed_missions_count !== void 0 || rawBody.rankingPosition !== void 0 || rawBody.ranking_position !== void 0 || rawBody.status !== void 0 || rawBody.visitedStartupsIds !== void 0)) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PROTECTED_FIELD_MUTATION_BLOCKED",
+          error: "Opera\xE7\xE3o bloqueada (HTTP 403): n\xE3o \xE9 permitido alterar papel, permiss\xF5es, pontua\xE7\xE3o ou progresso por esta rota."
+        };
+      }
+      try {
+        const data = await runTx(async (client) => {
+          const curRes = await client.query(
+            "SELECT * FROM participants WHERE id = $1 FOR UPDATE",
+            [participantId]
+          );
+          const currentRow = curRes.rows[0];
+          if (!currentRow) {
+            throw Object.assign(new Error("PARTICIPANT_NOT_FOUND"), {
+              customResult: {
+                ok: false,
+                httpStatus: 404,
+                code: "PARTICIPANT_NOT_FOUND",
+                error: "Participante n\xE3o encontrado."
+              }
+            });
+          }
+          const current = mapPgParticipantRow5(currentRow);
+          const rawName = rawBody.name !== void 0 ? String(rawBody.name).trim() : current.name;
+          if (!rawName || rawName.length < 2) {
+            throw Object.assign(new Error("INVALID_NAME"), {
+              customResult: {
+                ok: false,
+                httpStatus: 400,
+                code: "INVALID_NAME",
+                error: "Informe um nome completo v\xE1lido (m\xEDnimo 2 caracteres)."
+              }
+            });
+          }
+          const rawEmail = rawBody.email !== void 0 ? String(rawBody.email).trim().toLowerCase() : current.email.toLowerCase();
+          if (!rawEmail || !EMAIL_VALIDATION_REGEX2.test(rawEmail)) {
+            throw Object.assign(new Error("INVALID_EMAIL"), {
+              customResult: {
+                ok: false,
+                httpStatus: 400,
+                code: "INVALID_EMAIL",
+                error: "Informe um endere\xE7o de e-mail v\xE1lido."
+              }
+            });
+          }
+          const eventId = String(currentRow.event_id || "default");
+          const ownerRes = await client.query(
+            "SELECT id FROM participants WHERE event_id = $1 AND LOWER(email) = $2 AND id != $3 LIMIT 1",
+            [eventId, rawEmail, participantId]
+          );
+          if (ownerRes.rows[0]) {
+            throw Object.assign(new Error("EMAIL_ALREADY_IN_USE"), {
+              customResult: {
+                ok: false,
+                httpStatus: 409,
+                code: "EMAIL_ALREADY_IN_USE",
+                error: "Este e-mail j\xE1 est\xE1 cadastrado para outro participante."
+              }
+            });
+          }
+          let nextPhone = current.phone ?? null;
+          if (rawBody.phone !== void 0) {
+            const phoneCheck = normalizeAndValidateBrazilianPhone(rawBody.phone);
+            if (!phoneCheck.ok) {
+              throw Object.assign(new Error(phoneCheck.code), {
+                customResult: {
+                  ok: false,
+                  httpStatus: 400,
+                  code: phoneCheck.code,
+                  error: phoneCheck.error
+                }
+              });
+            }
+            nextPhone = phoneCheck.normalized;
+          }
+          const currentPassword = typeof rawBody.currentPassword === "string" ? rawBody.currentPassword : "";
+          const newPassword = typeof rawBody.newPassword === "string" ? rawBody.newPassword : "";
+          const confirmNewPassword = typeof rawBody.confirmNewPassword === "string" ? rawBody.confirmNewPassword : "";
+          const wantsPasswordChange = Boolean(currentPassword || newPassword || confirmNewPassword);
+          let nextPasswordHash = null;
+          if (wantsPasswordChange) {
+            if (!currentPassword) {
+              throw Object.assign(new Error("CURRENT_PASSWORD_REQUIRED"), {
+                customResult: {
+                  ok: false,
+                  httpStatus: 400,
+                  code: "CURRENT_PASSWORD_REQUIRED",
+                  error: "Informe sua senha atual para definir uma nova senha."
+                }
+              });
+            }
+            if (!newPassword || newPassword.length < MIN_PASSWORD_LENGTH2) {
+              throw Object.assign(new Error("WEAK_PASSWORD"), {
+                customResult: {
+                  ok: false,
+                  httpStatus: 400,
+                  code: "WEAK_PASSWORD",
+                  error: `A nova senha deve conter pelo menos ${MIN_PASSWORD_LENGTH2} caracteres.`
+                }
+              });
+            }
+            if (newPassword !== confirmNewPassword) {
+              throw Object.assign(new Error("PASSWORD_MISMATCH"), {
+                customResult: {
+                  ok: false,
+                  httpStatus: 400,
+                  code: "PASSWORD_MISMATCH",
+                  error: "A nova senha e a confirma\xE7\xE3o n\xE3o coincidem."
+                }
+              });
+            }
+            const storedHash = currentRow.password_hash ? String(currentRow.password_hash) : null;
+            if (!verifyPassword(currentPassword, storedHash)) {
+              throw Object.assign(new Error("INVALID_CURRENT_PASSWORD"), {
+                customResult: {
+                  ok: false,
+                  httpStatus: 401,
+                  code: "INVALID_CURRENT_PASSWORD",
+                  error: "A senha atual informada est\xE1 incorreta."
+                }
+              });
+            }
+            nextPasswordHash = hashPassword(newPassword);
+          }
+          const nextNickname = rawBody.nickname !== void 0 && String(rawBody.nickname).trim().length > 0 ? String(rawBody.nickname).trim() : rawName.split(/\s+/)[0];
+          const nextAvatar = computeInitialsFromName(rawName);
+          if (nextPasswordHash) {
+            await client.query(
+              "UPDATE participants SET name = $1, nickname = $2, email = $3, phone = $4, avatar = $5, password_hash = $6 WHERE id = $7",
+              [rawName, nextNickname, rawEmail, nextPhone, nextAvatar, nextPasswordHash, participantId]
+            );
+          } else {
+            await client.query(
+              "UPDATE participants SET name = $1, nickname = $2, email = $3, phone = $4, avatar = $5 WHERE id = $6",
+              [rawName, nextNickname, rawEmail, nextPhone, nextAvatar, participantId]
+            );
+          }
+          if (rawEmail !== current.email.toLowerCase()) {
+            await client.query(
+              "UPDATE auth_sessions SET user_email = $1 WHERE user_id = $2 AND revoked = FALSE",
+              [rawEmail, participantId]
+            );
+          }
+          const updated = await getParticipantByIdPg(client, participantId);
+          return {
+            ok: true,
+            participant: updated,
+            passwordChanged: Boolean(nextPasswordHash),
+            message: nextPasswordHash ? "Dados cadastrais e senha atualizados com sucesso." : "Dados cadastrais atualizados com sucesso."
+          };
+        });
+        return { ok: true, httpStatus: 200, data };
+      } catch (err) {
+        if (err?.customResult) return err.customResult;
+        if (isPgUniqueViolation(err)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EMAIL_ALREADY_IN_USE",
+            error: "Este e-mail j\xE1 est\xE1 cadastrado para outro participante."
+          };
+        }
+        throw err;
+      }
+    },
+    async getImageConsent(userId) {
+      const current = await runRead((client) => getParticipantByIdPg(client, userId));
+      if (!current) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o inv\xE1lida ou usu\xE1rio n\xE3o encontrado."
+        };
+      }
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          authorized: Boolean(current.imagePublicityConsent),
+          updatedAt: current.imagePublicityConsentUpdatedAt ?? null,
+          version: current.imagePublicityConsentVersion ?? null,
+          currentVersion: CURRENT_IMAGE_CONSENT_VERSION,
+          consentText: CURRENT_IMAGE_CONSENT_TEXT,
+          optional: true,
+          legalBasis: "Consentimento livre, informado e revog\xE1vel (LGPD, Art. 7\xBA, I)",
+          validationNote: "O envio de evid\xEAncias para valida\xE7\xE3o de miss\xF5es independe desta autoriza\xE7\xE3o e permanece privado."
+        }
+      };
+    },
+    async updateImageConsent(userId, authorized) {
+      if (typeof authorized !== "boolean") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_CONSENT_VALUE",
+          error: 'Informe o campo booleano "authorized" (true ou false).'
+        };
+      }
+      const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const updated = await runTx(async (client) => {
+        const res = await client.query(
+          `UPDATE participants
+           SET image_publicity_consent = $1,
+               image_publicity_consent_updated_at = $2,
+               image_publicity_consent_version = $3
+           WHERE id = $4`,
+          [authorized, updatedAt, CURRENT_IMAGE_CONSENT_VERSION, userId]
+        );
+        return (res.rowCount || 0) > 0;
+      });
+      if (!updated) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o inv\xE1lida ou usu\xE1rio n\xE3o encontrado."
+        };
+      }
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          ok: true,
+          authorized,
+          updatedAt,
+          version: CURRENT_IMAGE_CONSENT_VERSION,
+          message: authorized ? "Autoriza\xE7\xE3o opcional para divulga\xE7\xE3o p\xFAblica de imagem registrada com sucesso." : "Autoriza\xE7\xE3o para divulga\xE7\xE3o p\xFAblica de imagem revogada. A revoga\xE7\xE3o n\xE3o impede sua participa\xE7\xE3o nem o envio de evid\xEAncias."
+        }
+      };
+    },
+    async updateParticipantStatus(participantId, status, role) {
+      if (role !== void 0) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          error: "N\xE3o \xE9 permitido alterar o papel (role) de usu\xE1rios por este endpoint."
+        };
+      }
+      const list = await runTx(async (client) => {
+        await client.query("UPDATE participants SET status = $1 WHERE id = $2", [
+          status,
+          participantId
+        ]);
+        return listParticipantsPg(client);
+      });
+      return { ok: true, httpStatus: 200, data: list };
+    }
+  };
+}
+
+// server/repositories/participantsBootstrap/participantsBootstrapRepository.sqlite.ts
+import crypto6 from "node:crypto";
+function createSqliteParticipantsBootstrapRepository(targetDb = db) {
+  const authRepo = createSqliteAuthRepository();
+  const missionRepo = createSqliteMissionEngineRepository(targetDb);
+  const evidenceRepo = createSqliteEvidenceValidationRepository({ targetDb });
+  return {
+    driver: "sqlite",
+    async getHealth() {
+      return {
+        status: "ok",
+        engine: "node:sqlite (SQLite3)",
+        driver: "sqlite",
+        rbac: "enabled (PARTICIPANT | ADMIN)",
+        hasConfiguredAdmin: await authRepo.hasAdminAccount(),
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      };
+    },
+    async getBootstrap(session) {
+      const isAdmin = session?.role === "ADMIN";
+      const isParticipantSession = session?.role === "PARTICIPANT";
+      let authenticatedParticipant = null;
+      if (session) {
+        const bySession = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(session.userId);
+        if (bySession) {
+          authenticatedParticipant = mapParticipantRow(bySession);
+        }
+      }
+      const missions = isAdmin ? targetDb.prepare(
+        "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
+      ).all().map(mapMissionRow) : authenticatedParticipant && isParticipantSession ? await missionRepo.getParticipantMissions(authenticatedParticipant.id) : targetDb.prepare(
+        "SELECT * FROM missions WHERE active = 1 ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
+      ).all().map(mapMissionRow);
+      if (authenticatedParticipant && isParticipantSession) {
+        const refreshed = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(authenticatedParticipant.id);
+        if (refreshed) authenticatedParticipant = mapParticipantRow(refreshed);
+      }
+      const guestParticipant = {
+        id: "",
+        name: "",
+        nickname: "",
+        email: "",
+        phone: "",
+        role: "PARTICIPANT",
+        avatar: "",
+        points: 0,
+        rankingPosition: 0,
+        completedMissionsCount: 0,
+        visitedStartupsIds: [],
+        registeredAt: "",
+        status: "Ativo",
+        privacy: {
+          showNicknameInPublicRanking: true,
+          allowActivityNotifications: false,
+          shareStartupInterests: false
+        }
+      };
+      const participant = authenticatedParticipant || guestParticipant;
+      const startups = (isAdmin ? targetDb.prepare("SELECT * FROM startups").all() : targetDb.prepare("SELECT * FROM startups WHERE active = 1").all()).map(mapStartupRow);
+      const qrCodes = targetDb.prepare("SELECT * FROM qr_codes").all().map(mapQRCodeRow);
+      const publicRanking = getPublicRankingFromDb(authenticatedParticipant?.id);
+      const dailyRankings = getDailyRankingsFromDb(targetDb, {
+        currentUserId: authenticatedParticipant?.id
+      });
+      const settingsRow = targetDb.prepare("SELECT * FROM event_settings WHERE id = 1").get();
+      const activeTimerRows = targetDb.prepare("SELECT timer_enabled FROM missions WHERE active = 1").all();
+      const eventSettings = mapEventSettingsRow(
+        settingsRow,
+        activeTimerRows.map((r) => r.timer_enabled)
+      );
+      const allParticipants = isAdmin ? targetDb.prepare(
+        "SELECT * FROM participants WHERE UPPER(role) = 'PARTICIPANT' ORDER BY ranking_position ASC"
+      ).all().map(mapParticipantRow) : [];
+      const validationQueue = isAdmin ? await evidenceRepo.listAdminValidations() : authenticatedParticipant && isParticipantSession ? (() => {
+        const participantRows = targetDb.prepare("SELECT * FROM mission_completions WHERE participant_id = ? ORDER BY rowid DESC").all(authenticatedParticipant.id);
+        const filesMap = getEvidenceFilesForCompletions(
+          participantRows.map((r) => String(r.id)),
+          targetDb
+        );
+        return participantRows.map((r) => mapValidationRow(r, filesMap.get(String(r.id))));
+      })() : [];
+      const pointsTransactions = isAdmin ? targetDb.prepare("SELECT * FROM points_transactions ORDER BY rowid DESC").all().map(mapTransactionRow) : [];
+      const governancePlans = isAdmin ? targetDb.prepare("SELECT * FROM governance_plans ORDER BY code ASC").all().map(mapGovernancePlanRow) : [];
+      const adminMetrics = isAdmin ? getAdminMetricsFromDb(targetDb) : {
+        registeredParticipants: publicRanking.length,
+        activeParticipants: 0,
+        inactiveParticipants: publicRanking.length,
+        startedMissions: 0,
+        completedMissions: 0,
+        expiredMissions: 0,
+        missionCompletionRate: 0,
+        averageCompletionSeconds: null,
+        totalSpeedBonusAwarded: 0,
+        qrCodesScanned: 0,
+        registeredStartups: startups.length,
+        totalPointsDistributed: 0,
+        participationRate: 0,
+        engagementByDay: [],
+        participationByStartup: [],
+        missionPerformance: []
+      };
+      const homologations = targetDb.prepare("SELECT * FROM winner_homologations ORDER BY homologated_at_ms DESC").all().map(mapHomologationRow);
+      return {
+        participant,
+        allParticipants,
+        startups,
+        missions,
+        qrCodes,
+        validationQueue,
+        publicRanking,
+        dailyRankings,
+        homologations,
+        pointsTransactions,
+        eventSettings,
+        governancePlans,
+        adminMetrics,
+        auth: {
+          authenticated: Boolean(session && authenticatedParticipant),
+          role: session && authenticatedParticipant ? session.role : null,
+          userId: session && authenticatedParticipant ? session.userId : null,
+          email: session && authenticatedParticipant ? session.email : null,
+          hasConfiguredAdmin: await authRepo.hasAdminAccount()
+        }
+      };
+    },
+    async registerParticipant(input) {
+      if (input.role && String(input.role).toUpperCase() === "ADMIN") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PRIVILEGE_ESCALATION_BLOCKED",
+          error: "Opera\xE7\xE3o bloqueada (HTTP 403): n\xE3o \xE9 permitido atribuir papel ADMIN pelo cadastro de participantes."
+        };
+      }
+      const privacyCheck = validatePrivacyNoticeAcceptance2({
+        privacyNoticeAccepted: input.privacyNoticeAccepted,
+        privacyNoticeVersion: input.privacyNoticeVersion
+      });
+      if (!privacyCheck.ok) return privacyCheck;
+      const phoneCheck = normalizeAndValidateBrazilianPhone(input.phone);
+      if (!phoneCheck.ok) {
+        return { ok: false, httpStatus: 400, code: phoneCheck.code, error: phoneCheck.error };
+      }
+      const cleanName = (input.name || "Participante Summit").trim();
+      const cleanEmail = (input.email || `visitante.${Date.now()}@summit2026.br`).trim().toLowerCase();
+      const nickname = cleanName.split(/\s+/)[0];
+      const initials = computeInitialsFromName(cleanName);
+      const passwordHash = input.password ? hashPassword(input.password) : hashPassword(crypto6.randomUUID());
+      const newId = `part-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const nowStr = (/* @__PURE__ */ new Date()).toLocaleString("pt-BR", {
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        const existing = targetDb.prepare("SELECT id FROM participants WHERE LOWER(email) = ? LIMIT 1").get(cleanEmail);
+        if (existing) {
+          targetDb.exec("ROLLBACK;");
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EMAIL_ALREADY_REGISTERED",
+            error: "Este e-mail j\xE1 possui cadastro. Fa\xE7a login para acessar sua conta."
+          };
+        }
+        targetDb.prepare("UPDATE participants SET is_current_session = 0 WHERE UPPER(role) = 'PARTICIPANT'").run();
+        targetDb.prepare(`
+            INSERT INTO participants (
+              id, name, nickname, email, phone, password_hash, role, avatar, points, ranking_position,
+              completed_missions_count, visited_startups_json,
+              registered_at, status, show_nickname_in_public_ranking,
+              allow_activity_notifications, share_startup_interests, is_current_session,
+              privacy_notice_accepted, privacy_notice_accepted_at, privacy_notice_version
+            ) VALUES (?, ?, ?, ?, ?, ?, 'PARTICIPANT', ?, 0, 1, 0, '[]', ?, 'Ativo', 1, 1, 0, 1, 1, ?, ?)
+          `).run(
+          newId,
+          cleanName,
+          nickname,
+          cleanEmail,
+          phoneCheck.normalized,
+          passwordHash,
+          initials || "PS",
+          nowStr,
+          privacyCheck.acceptedAt,
+          privacyCheck.version
+        );
+        ensureParticipantFirstMissionUnlockedInDb(newId);
+        recalculateRankingsInDb();
+        targetDb.exec("COMMIT;");
+      } catch (err) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+        }
+        if (String(err?.message || "").includes("UNIQUE constraint failed")) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: "EMAIL_ALREADY_REGISTERED",
+            error: "Este e-mail j\xE1 possui cadastro. Fa\xE7a login para acessar sua conta."
+          };
+        }
+        throw err;
+      }
+      const createdRow = targetDb.prepare("SELECT * FROM participants WHERE id = ?").get(newId);
+      const user = mapParticipantRow(createdRow);
+      const sessionToken = await authRepo.createSession({
+        userId: user.id,
+        email: user.email,
+        role: "PARTICIPANT"
+      });
+      return {
+        ok: true,
+        httpStatus: 201,
+        data: {
+          token: sessionToken.token,
+          expiresAt: sessionToken.expiresAt,
+          user,
+          message: "Cadastro gravado com sucesso no banco de dados SQLite!"
+        }
+      };
+    },
+    async recoverPassword(email) {
+      return {
+        message: `Instru\xE7\xF5es de redefini\xE7\xE3o registradas para ${email} no servidor Express/SQLite.`
+      };
+    },
+    async listParticipants() {
+      recalculateRankingsInDb();
+      const rows = targetDb.prepare(
+        "SELECT * FROM participants WHERE UPPER(role) = 'PARTICIPANT' ORDER BY ranking_position ASC"
+      ).all();
+      return rows.map(mapParticipantRow);
+    },
+    async getParticipantById(userId) {
+      recalculateRankingsInDb();
+      const row = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(userId);
+      return row ? mapParticipantRow(row) : null;
+    },
+    async updateParticipantProfile(participantId, rawBody, options) {
+      if (rawBody.id !== void 0 && String(rawBody.id) !== participantId || rawBody.participantId !== void 0 && String(rawBody.participantId) !== participantId) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "FORBIDDEN_OTHER_PARTICIPANT",
+          error: "Opera\xE7\xE3o bloqueada (HTTP 403): voc\xEA s\xF3 pode atualizar os seus pr\xF3prios dados cadastrais."
+        };
+      }
+      if (!options?.allowAdminFields && (rawBody.role !== void 0 || rawBody.isAdmin !== void 0 || rawBody.permissions !== void 0 || rawBody.points !== void 0 || rawBody.completedMissionsCount !== void 0 || rawBody.completed_missions_count !== void 0 || rawBody.rankingPosition !== void 0 || rawBody.ranking_position !== void 0 || rawBody.status !== void 0 || rawBody.visitedStartupsIds !== void 0)) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "PROTECTED_FIELD_MUTATION_BLOCKED",
+          error: "Opera\xE7\xE3o bloqueada (HTTP 403): n\xE3o \xE9 permitido alterar papel, permiss\xF5es, pontua\xE7\xE3o ou progresso por esta rota."
+        };
+      }
+      const currentRow = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(participantId);
+      if (!currentRow) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: "PARTICIPANT_NOT_FOUND",
+          error: "Participante n\xE3o encontrado."
+        };
+      }
+      const current = mapParticipantRow(currentRow);
+      const rawName = rawBody.name !== void 0 ? String(rawBody.name).trim() : current.name;
+      if (!rawName || rawName.length < 2) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_NAME",
+          error: "Informe um nome completo v\xE1lido (m\xEDnimo 2 caracteres)."
+        };
+      }
+      const rawEmail = rawBody.email !== void 0 ? String(rawBody.email).trim().toLowerCase() : current.email.toLowerCase();
+      if (!rawEmail || !EMAIL_VALIDATION_REGEX2.test(rawEmail)) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_EMAIL",
+          error: "Informe um endere\xE7o de e-mail v\xE1lido."
+        };
+      }
+      const emailOwner = targetDb.prepare("SELECT id FROM participants WHERE LOWER(email) = ? AND id != ? LIMIT 1").get(rawEmail, participantId);
+      if (emailOwner) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: "EMAIL_ALREADY_IN_USE",
+          error: "Este e-mail j\xE1 est\xE1 cadastrado para outro participante."
+        };
+      }
+      let nextPhone = current.phone ?? null;
+      if (rawBody.phone !== void 0) {
+        const phoneCheck = normalizeAndValidateBrazilianPhone(rawBody.phone);
+        if (!phoneCheck.ok) {
+          return { ok: false, httpStatus: 400, code: phoneCheck.code, error: phoneCheck.error };
+        }
+        nextPhone = phoneCheck.normalized;
+      }
+      const currentPassword = typeof rawBody.currentPassword === "string" ? rawBody.currentPassword : "";
+      const newPassword = typeof rawBody.newPassword === "string" ? rawBody.newPassword : "";
+      const confirmNewPassword = typeof rawBody.confirmNewPassword === "string" ? rawBody.confirmNewPassword : "";
+      const wantsPasswordChange = Boolean(currentPassword || newPassword || confirmNewPassword);
+      let nextPasswordHash = null;
+      if (wantsPasswordChange) {
+        if (!currentPassword) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: "CURRENT_PASSWORD_REQUIRED",
+            error: "Informe sua senha atual para definir uma nova senha."
+          };
+        }
+        if (!newPassword || newPassword.length < MIN_PASSWORD_LENGTH2) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: "WEAK_PASSWORD",
+            error: `A nova senha deve conter pelo menos ${MIN_PASSWORD_LENGTH2} caracteres.`
+          };
+        }
+        if (newPassword !== confirmNewPassword) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: "PASSWORD_MISMATCH",
+            error: "A nova senha e a confirma\xE7\xE3o n\xE3o coincidem."
+          };
+        }
+        const storedHash = currentRow.password_hash ? String(currentRow.password_hash) : null;
+        if (!verifyPassword(currentPassword, storedHash)) {
+          return {
+            ok: false,
+            httpStatus: 401,
+            code: "INVALID_CURRENT_PASSWORD",
+            error: "A senha atual informada est\xE1 incorreta."
+          };
+        }
+        nextPasswordHash = hashPassword(newPassword);
+      }
+      const nextNickname = rawBody.nickname !== void 0 && String(rawBody.nickname).trim().length > 0 ? String(rawBody.nickname).trim() : rawName.split(/\s+/)[0];
+      const nextAvatar = computeInitialsFromName(rawName);
+      targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        if (nextPasswordHash) {
+          targetDb.prepare(
+            "UPDATE participants SET name = ?, nickname = ?, email = ?, phone = ?, avatar = ?, password_hash = ? WHERE id = ?"
+          ).run(rawName, nextNickname, rawEmail, nextPhone, nextAvatar, nextPasswordHash, participantId);
+        } else {
+          targetDb.prepare(
+            "UPDATE participants SET name = ?, nickname = ?, email = ?, phone = ?, avatar = ? WHERE id = ?"
+          ).run(rawName, nextNickname, rawEmail, nextPhone, nextAvatar, participantId);
+        }
+        if (rawEmail !== current.email.toLowerCase()) {
+          targetDb.prepare("UPDATE auth_sessions SET user_email = ? WHERE user_id = ? AND revoked = 0").run(rawEmail, participantId);
+        }
+        targetDb.exec("COMMIT;");
+      } catch (err) {
+        targetDb.exec("ROLLBACK;");
+        throw err;
+      }
+      recalculateRankingsInDb();
+      const updatedRow = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(participantId);
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          ok: true,
+          participant: mapParticipantRow(updatedRow),
+          passwordChanged: Boolean(nextPasswordHash),
+          message: nextPasswordHash ? "Dados cadastrais e senha atualizados com sucesso." : "Dados cadastrais atualizados com sucesso."
+        }
+      };
+    },
+    async getImageConsent(userId) {
+      const row = targetDb.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(userId);
+      if (!row) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o inv\xE1lida ou usu\xE1rio n\xE3o encontrado."
+        };
+      }
+      const current = mapParticipantRow(row);
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          authorized: Boolean(current.imagePublicityConsent),
+          updatedAt: current.imagePublicityConsentUpdatedAt ?? null,
+          version: current.imagePublicityConsentVersion ?? null,
+          currentVersion: CURRENT_IMAGE_CONSENT_VERSION,
+          consentText: CURRENT_IMAGE_CONSENT_TEXT,
+          optional: true,
+          legalBasis: "Consentimento livre, informado e revog\xE1vel (LGPD, Art. 7\xBA, I)",
+          validationNote: "O envio de evid\xEAncias para valida\xE7\xE3o de miss\xF5es independe desta autoriza\xE7\xE3o e permanece privado."
+        }
+      };
+    },
+    async updateImageConsent(userId, authorized) {
+      if (typeof authorized !== "boolean") {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: "INVALID_CONSENT_VALUE",
+          error: 'Informe o campo booleano "authorized" (true ou false).'
+        };
+      }
+      const row = targetDb.prepare("SELECT id FROM participants WHERE id = ? LIMIT 1").get(userId);
+      if (!row) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: "AUTH_REQUIRED",
+          error: "Sess\xE3o inv\xE1lida ou usu\xE1rio n\xE3o encontrado."
+        };
+      }
+      const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      targetDb.prepare(
+        `UPDATE participants
+           SET image_publicity_consent = ?,
+               image_publicity_consent_updated_at = ?,
+               image_publicity_consent_version = ?
+           WHERE id = ?`
+      ).run(authorized ? 1 : 0, updatedAt, CURRENT_IMAGE_CONSENT_VERSION, userId);
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          ok: true,
+          authorized,
+          updatedAt,
+          version: CURRENT_IMAGE_CONSENT_VERSION,
+          message: authorized ? "Autoriza\xE7\xE3o opcional para divulga\xE7\xE3o p\xFAblica de imagem registrada com sucesso." : "Autoriza\xE7\xE3o para divulga\xE7\xE3o p\xFAblica de imagem revogada. A revoga\xE7\xE3o n\xE3o impede sua participa\xE7\xE3o nem o envio de evid\xEAncias."
+        }
+      };
+    },
+    async updateParticipantStatus(participantId, status, role) {
+      if (role !== void 0) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          error: "N\xE3o \xE9 permitido alterar o papel (role) de usu\xE1rios por este endpoint."
+        };
+      }
+      targetDb.prepare("UPDATE participants SET status = ? WHERE id = ?").run(status, participantId);
+      const rows = targetDb.prepare(
+        "SELECT * FROM participants WHERE UPPER(role) = 'PARTICIPANT' ORDER BY ranking_position ASC"
+      ).all();
+      return { ok: true, httpStatus: 200, data: rows.map(mapParticipantRow) };
+    }
+  };
+}
+
+// server/repositories/participantsBootstrap/participantsBootstrapRepository.ts
+var cachedSqliteRepo6 = null;
+var cachedPgRepo6 = null;
+function getParticipantsBootstrapRepository(env = process.env) {
+  const driver = resolveDbDriver(env);
+  if (driver === "postgres") {
+    if (!cachedPgRepo6) {
+      cachedPgRepo6 = createPgParticipantsBootstrapRepository(getPgPool(env));
+    }
+    return cachedPgRepo6;
+  }
+  if (!cachedSqliteRepo6) {
+    cachedSqliteRepo6 = createSqliteParticipantsBootstrapRepository();
+  }
+  return cachedSqliteRepo6;
+}
+
 // server/index.ts
-initializeDatabase();
-var app = express();
+if (isSqliteDriver()) {
+  initializeDatabase();
+}
+var app = express2();
 var PORT = Number(process.env.PORT) || 3001;
 var isShuttingDown = false;
 if (process.env.TRUST_PROXY === "true" || process.env.TRUST_PROXY === "1") {
@@ -3479,7 +16462,7 @@ app.use((req, res, next) => {
     return;
   }
   const originalJson = res.json.bind(res);
-  res.json = ((body) => {
+  res.json = (body) => {
     try {
       const jsonStr = JSON.stringify(body);
       if (jsonStr && jsonStr.length >= 1024 && !res.headersSent) {
@@ -3493,7 +16476,7 @@ app.use((req, res, next) => {
     } catch {
     }
     return originalJson(body);
-  });
+  };
   next();
 });
 app.use((_req, res, next) => {
@@ -3559,7 +16542,7 @@ app.use((req, res, next) => {
     ]
   })(req, res, next);
 });
-app.use(express.json());
+app.use(express2.json());
 var DEFAULT_RATE_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1e3;
 var loginRateLimiter = createInMemoryRateLimiter({
   routeKey: "auth_login",
@@ -3579,20 +16562,18 @@ var registerRateLimiter = createInMemoryRateLimiter({
   maxRequests: Number(process.env.RATE_LIMIT_REGISTER_MAX) || 10,
   message: "Muitas tentativas de cadastro em sequ\xEAncia. Aguarde alguns minutos e tente novamente."
 });
+var recoverPasswordRateLimiter = createInMemoryRateLimiter({
+  routeKey: "auth_recover_password",
+  windowMs: DEFAULT_RATE_WINDOW_MS,
+  maxRequests: Number(process.env.RATE_LIMIT_RECOVER_MAX) || 5,
+  message: "Muitas solicita\xE7\xF5es de recupera\xE7\xE3o de senha. Aguarde alguns minutos e tente novamente."
+});
 var evidenceUploadRateLimiter = createInMemoryRateLimiter({
   routeKey: "evidences_upload",
   windowMs: DEFAULT_RATE_WINDOW_MS,
   maxRequests: Number(process.env.RATE_LIMIT_UPLOAD_MAX) || 20,
   message: "Limite tempor\xE1rio de envios de evid\xEAncia atingido. Aguarde alguns minutos."
 });
-function getAuthenticatedUserById(userId) {
-  const row = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(userId);
-  return row ? mapParticipantRow(row) : null;
-}
-function hasAdminAccountInDb() {
-  const row = db.prepare("SELECT COUNT(*) as total FROM participants WHERE UPPER(role) = 'ADMIN'").get();
-  return row.total > 0;
-}
 function assertParticipantEligibleForCompetition(targetDb, participantId) {
   const row = targetDb.prepare("SELECT status, disqualification_reason FROM participants WHERE id = ? LIMIT 1").get(participantId);
   if (row && String(row.status) === "Desclassificado") {
@@ -3684,143 +16665,6 @@ function creditPointsInSql(params) {
     effectiveDelta,
     alreadyProcessed: false
   };
-}
-function getParticipantMissionsFromDb(participant) {
-  if (participant.role === "PARTICIPANT") {
-    ensureParticipantFirstMissionUnlockedInDb(participant.id);
-  }
-  const baseMissionsRows = db.prepare(
-    "SELECT * FROM missions WHERE sequence_order IS NOT NULL AND active = 1 ORDER BY sequence_order ASC"
-  ).all();
-  const pmRows = db.prepare(
-    "SELECT * FROM participant_missions WHERE participant_id = ? ORDER BY sequence_order ASC"
-  ).all(participant.id);
-  const pmByMissionId = /* @__PURE__ */ new Map();
-  for (const r of pmRows) {
-    pmByMissionId.set(String(r.mission_id), r);
-  }
-  const completedTrackSeqs = /* @__PURE__ */ new Set();
-  for (const mRow of baseMissionsRows) {
-    const mId = String(mRow.id);
-    const trackKey = String(mRow.track_id || "default");
-    const seq = Number(mRow.sequence_order);
-    const pm = pmByMissionId.get(mId);
-    const completeTx = findActiveTransactionByEventKeys(participant.id, [
-      `COMPLETE:${participant.id}:${mId}`,
-      `COMPLETE:${participant.id}:${mId}:POST_SIM_REV`
-    ]);
-    if (pm && String(pm.status) === "Conclu\xEDda" || completeTx) {
-      completedTrackSeqs.add(`${trackKey}:${seq}`);
-    }
-  }
-  const nowMs = Date.now();
-  const officialMapped = baseMissionsRows.map((mRow) => {
-    const m = mapMissionRow(mRow);
-    const trackKey = String(mRow.track_id || "default");
-    const seq = Number(mRow.sequence_order);
-    const pm = pmByMissionId.get(m.id);
-    const isCompleted = completedTrackSeqs.has(`${trackKey}:${seq}`);
-    let computedStatus = "Dispon\xEDvel";
-    if (isCompleted) {
-      computedStatus = "Conclu\xEDda";
-    } else if (seq > 1 && !completedTrackSeqs.has(`${trackKey}:${seq - 1}`)) {
-      computedStatus = "Bloqueada";
-    } else if (isMissionBeforeAvailableFrom(mRow.available_from).blocked) {
-      computedStatus = "Bloqueada";
-    } else {
-      const pmStatus = pm ? String(pm.status) : "Dispon\xEDvel";
-      if (pmStatus === "Aguardando valida\xE7\xE3o") {
-        computedStatus = "Aguardando valida\xE7\xE3o";
-      } else if (pmStatus === "Em andamento") {
-        computedStatus = "Em andamento";
-      } else {
-        computedStatus = "Dispon\xEDvel";
-      }
-    }
-    const isTimerEnabled = m.timerEnabled !== false;
-    const durationSeconds = !isTimerEnabled ? 0 : pm?.duration_seconds ? Number(pm.duration_seconds) : getMissionConfiguredDurationSeconds(m.id);
-    const startedAtMs = isTimerEnabled && pm?.started_at_ms ? Number(pm.started_at_ms) : null;
-    const submittedAtMs = pm?.submitted_at_ms ? Number(pm.submitted_at_ms) : null;
-    const targetEndAtMs = !isTimerEnabled ? null : pm?.target_end_at_ms ? Number(pm.target_end_at_ms) : startedAtMs ? startedAtMs + durationSeconds * 1e3 : null;
-    const completedAtMs = pm?.completed_at_ms ? Number(pm.completed_at_ms) : null;
-    const speedBonusAwarded = isTimerEnabled ? Number(pm?.speed_bonus_awarded || 0) : 0;
-    const rawMaxBonus = Number(mRow.max_speed_bonus);
-    const missionMaxBonus = isTimerEnabled && Number.isInteger(rawMaxBonus) && rawMaxBonus >= 0 ? rawMaxBonus : 0;
-    let elapsedSeconds = 0;
-    let remainingSeconds = durationSeconds;
-    let isExpired = false;
-    let potentialSpeedBonus = missionMaxBonus;
-    if (!isTimerEnabled) {
-      elapsedSeconds = 0;
-      remainingSeconds = 0;
-      isExpired = false;
-      potentialSpeedBonus = 0;
-    } else if (isCompleted) {
-      if (startedAtMs && (submittedAtMs || completedAtMs)) {
-        const refEndMs = submittedAtMs ?? completedAtMs;
-        elapsedSeconds = Math.max(0, Math.round((refEndMs - startedAtMs) / 1e3));
-        remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
-      } else {
-        elapsedSeconds = Number(pm?.elapsed_seconds || 0);
-        remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
-      }
-      isExpired = remainingSeconds <= 0;
-      potentialSpeedBonus = 0;
-    } else if (computedStatus === "Aguardando valida\xE7\xE3o" && startedAtMs && submittedAtMs) {
-      elapsedSeconds = Math.max(0, Math.round((submittedAtMs - startedAtMs) / 1e3));
-      remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
-      isExpired = remainingSeconds <= 0;
-      potentialSpeedBonus = isExpired ? 0 : Math.max(
-        0,
-        Math.min(missionMaxBonus, Math.round(missionMaxBonus * (remainingSeconds / durationSeconds)))
-      );
-    } else if (startedAtMs && targetEndAtMs) {
-      elapsedSeconds = Math.max(0, Math.round((nowMs - startedAtMs) / 1e3));
-      remainingSeconds = Math.max(0, Math.ceil((targetEndAtMs - nowMs) / 1e3));
-      isExpired = remainingSeconds <= 0;
-      potentialSpeedBonus = isExpired ? 0 : Math.max(
-        0,
-        Math.min(missionMaxBonus, Math.round(missionMaxBonus * (remainingSeconds / durationSeconds)))
-      );
-    }
-    return {
-      ...m,
-      status: computedStatus,
-      durationSeconds,
-      startedAtMs,
-      submittedAtMs,
-      targetEndAtMs,
-      completedAtMs,
-      elapsedSeconds,
-      remainingSeconds,
-      isExpired,
-      potentialSpeedBonus,
-      speedBonusAwarded,
-      serverTimeMs: nowMs
-    };
-  });
-  const extraEvidenceRows = db.prepare(
-    "SELECT * FROM missions WHERE sequence_order IS NULL AND active = 1 AND requires_evidence = 1 ORDER BY rowid ASC"
-  ).all();
-  const extraMapped = extraEvidenceRows.map((mRow) => {
-    const m = mapMissionRow(mRow);
-    const pm = pmByMissionId.get(m.id);
-    const subRow = db.prepare(
-      "SELECT status FROM mission_completions WHERE participant_id = ? AND mission_id = ? ORDER BY rowid DESC LIMIT 1"
-    ).get(participant.id, m.id);
-    let computedStatus = "Dispon\xEDvel";
-    if (pm && String(pm.status) === "Conclu\xEDda" || subRow?.status === "Aprovada") {
-      computedStatus = "Conclu\xEDda";
-    } else if (subRow?.status === "Pendente") {
-      computedStatus = "Aguardando valida\xE7\xE3o";
-    }
-    return {
-      ...m,
-      status: computedStatus,
-      serverTimeMs: nowMs
-    };
-  });
-  return [...officialMapped, ...extraMapped];
 }
 function completeSequentialMissionInSql(params) {
   const activeDb = params.targetDb || db;
@@ -4286,7 +17130,7 @@ function computeHomologationSnapshot(targetDb, scope, eventDate) {
         reversedPoints: Number(e.reversed_points || 0)
       }))
     };
-    const dataFingerprint2 = crypto3.createHash("sha256").update(JSON.stringify(canonicalPayload2)).digest("hex");
+    const dataFingerprint2 = crypto7.createHash("sha256").update(JSON.stringify(canonicalPayload2)).digest("hex");
     return {
       scope,
       eventDate: null,
@@ -4302,7 +17146,7 @@ function computeHomologationSnapshot(targetDb, scope, eventDate) {
       eventDate,
       leader: null,
       evidenceSummary: { total: 0, approved: 0, pending: 0, rejected: 0 },
-      dataFingerprint: crypto3.createHash("sha256").update(JSON.stringify({ scope: "DIARIO", eventDate, leader: null })).digest("hex")
+      dataFingerprint: crypto7.createHash("sha256").update(JSON.stringify({ scope: "DIARIO", eventDate, leader: null })).digest("hex")
     };
   }
   const liveDayRanking = computeLiveDailyRanking(targetDb, dayConfig);
@@ -4358,7 +17202,7 @@ function computeHomologationSnapshot(targetDb, scope, eventDate) {
       reversedPoints: Number(e.reversed_points || 0)
     }))
   };
-  const dataFingerprint = crypto3.createHash("sha256").update(JSON.stringify(canonicalPayload)).digest("hex");
+  const dataFingerprint = crypto7.createHash("sha256").update(JSON.stringify(canonicalPayload)).digest("hex");
   return {
     scope,
     eventDate: dayConfig.eventDate,
@@ -4390,235 +17234,28 @@ function revalidateActiveHomologationsInDb(targetDb, triggerReason) {
   }
   return invalidatedCount;
 }
-app.get("/api/health", (_req, res) => {
-  res.json({
-    status: "ok",
-    engine: "node:sqlite (SQLite3)",
-    rbac: "enabled (PARTICIPANT | ADMIN)",
-    hasConfiguredAdmin: hasAdminAccountInDb(),
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
-  });
-});
-app.get("/api/bootstrap", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  const isAdmin = session?.role === "ADMIN";
-  const isParticipantSession = session?.role === "PARTICIPANT";
-  let authenticatedParticipant = null;
-  if (session) {
-    const bySession = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(session.userId);
-    if (bySession) {
-      authenticatedParticipant = mapParticipantRow(bySession);
+registerMigratedRoutes(app, {
+  getAuthRepo: () => getAuthRepository(),
+  getCatalogAdminRepo: () => getCatalogAdminRepository(),
+  getMissionEngineRepo: () => getMissionEngineRepository(),
+  getEvidenceValidationRepo: () => getEvidenceValidationRepository(process.env, {
+    onPostMutation: (reason) => revalidateActiveHomologationsInDb(db, reason)
+  }),
+  getRankingHomologationRepo: () => getRankingHomologationRepository(),
+  getParticipantsBootstrapRepo: () => getParticipantsBootstrapRepository(),
+  authMiddlewares: { requireAuth, requireParticipant, requireAdmin },
+  loginRateLimiter,
+  adminLoginRateLimiter,
+  registerRateLimiter,
+  recoverPasswordRateLimiter,
+  evidenceUploadRateLimiter,
+  onSqliteLoginRefresh: () => {
+    if (isSqliteDriver()) {
+      recalculateRankingsInDb();
     }
   }
-  const missions = isAdmin ? db.prepare(
-    "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-  ).all().map(mapMissionRow) : authenticatedParticipant && isParticipantSession ? getParticipantMissionsFromDb(authenticatedParticipant) : db.prepare(
-    "SELECT * FROM missions WHERE active = 1 ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-  ).all().map(mapMissionRow);
-  if (authenticatedParticipant && isParticipantSession) {
-    const refreshed = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(authenticatedParticipant.id);
-    if (refreshed) {
-      authenticatedParticipant = mapParticipantRow(refreshed);
-    }
-  }
-  const guestParticipant = {
-    id: "",
-    name: "",
-    nickname: "",
-    email: "",
-    phone: "",
-    role: "PARTICIPANT",
-    avatar: "",
-    points: 0,
-    rankingPosition: 0,
-    completedMissionsCount: 0,
-    visitedStartupsIds: [],
-    registeredAt: "",
-    status: "Ativo",
-    privacy: {
-      showNicknameInPublicRanking: true,
-      allowActivityNotifications: false,
-      shareStartupInterests: false
-    }
-  };
-  const participant = authenticatedParticipant || guestParticipant;
-  const startups = (isAdmin ? db.prepare("SELECT * FROM startups").all() : db.prepare("SELECT * FROM startups WHERE active = 1").all()).map(mapStartupRow);
-  const qrCodes = db.prepare("SELECT * FROM qr_codes").all().map(mapQRCodeRow);
-  const publicRanking = getPublicRankingFromDb(authenticatedParticipant?.id);
-  const dailyRankings = getDailyRankingsFromDb(db, {
-    currentUserId: authenticatedParticipant?.id
-  });
-  const settingsRow = db.prepare("SELECT * FROM event_settings WHERE id = 1").get();
-  const eventSettings = mapEventSettingsRow(settingsRow);
-  const allParticipants = isAdmin ? db.prepare(
-    "SELECT * FROM participants WHERE UPPER(role) = 'PARTICIPANT' ORDER BY ranking_position ASC"
-  ).all().map(mapParticipantRow) : [];
-  const validationQueue = isAdmin ? getEnrichedAdminValidations() : authenticatedParticipant && isParticipantSession ? (() => {
-    const participantRows = db.prepare("SELECT * FROM mission_completions WHERE participant_id = ? ORDER BY rowid DESC").all(authenticatedParticipant.id);
-    const filesMap = getEvidenceFilesForCompletions(
-      participantRows.map((r) => String(r.id))
-    );
-    return participantRows.map((r) => mapValidationRow(r, filesMap.get(String(r.id))));
-  })() : [];
-  const pointsTransactions = isAdmin ? db.prepare("SELECT * FROM points_transactions ORDER BY rowid DESC").all().map(mapTransactionRow) : [];
-  const governancePlans = isAdmin ? db.prepare("SELECT * FROM governance_plans ORDER BY code ASC").all().map(mapGovernancePlanRow) : [];
-  const adminMetrics = isAdmin ? getAdminMetricsFromDb() : {
-    registeredParticipants: publicRanking.length,
-    activeParticipants: 0,
-    inactiveParticipants: publicRanking.length,
-    startedMissions: 0,
-    completedMissions: 0,
-    expiredMissions: 0,
-    missionCompletionRate: 0,
-    averageCompletionSeconds: null,
-    totalSpeedBonusAwarded: 0,
-    qrCodesScanned: 0,
-    registeredStartups: startups.length,
-    totalPointsDistributed: 0,
-    participationRate: 0,
-    engagementByDay: [],
-    participationByStartup: [],
-    missionPerformance: []
-  };
-  const homologations = db.prepare("SELECT * FROM winner_homologations ORDER BY homologated_at_ms DESC").all().map(mapHomologationRow);
-  res.json({
-    participant,
-    allParticipants,
-    startups,
-    missions,
-    qrCodes,
-    validationQueue,
-    publicRanking,
-    dailyRankings,
-    homologations,
-    pointsTransactions,
-    eventSettings,
-    governancePlans,
-    adminMetrics,
-    auth: {
-      authenticated: Boolean(session && authenticatedParticipant),
-      role: session && authenticatedParticipant ? session.role : null,
-      userId: session && authenticatedParticipant ? session.userId : null,
-      email: session && authenticatedParticipant ? session.email : null,
-      hasConfiguredAdmin: hasAdminAccountInDb()
-    }
-  });
 });
-app.get("/api/auth/session", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({
-      authenticated: false,
-      hasConfiguredAdmin: hasAdminAccountInDb(),
-      error: "Sess\xE3o inv\xE1lida, expirada ou n\xE3o autenticada."
-    });
-    return;
-  }
-  const userRow = db.prepare("SELECT * FROM participants WHERE id = ?").get(session.userId);
-  res.json({
-    authenticated: true,
-    session,
-    user: mapParticipantRow(userRow),
-    hasConfiguredAdmin: hasAdminAccountInDb()
-  });
-});
-app.post("/api/auth/login", loginRateLimiter, (req, res) => {
-  const { email, password } = req.body || {};
-  const cleanEmail = (email || "").trim().toLowerCase();
-  if (!cleanEmail || !password) {
-    res.status(401).json({
-      error: "E-mail ou senha inv\xE1lidos.",
-      code: "INVALID_CREDENTIALS"
-    });
-    return;
-  }
-  const row = db.prepare("SELECT * FROM participants WHERE LOWER(email) = ? LIMIT 1").get(cleanEmail);
-  if (!row || String(row.status) === "Inativo") {
-    res.status(401).json({
-      error: "E-mail ou senha inv\xE1lidos.",
-      code: "INVALID_CREDENTIALS"
-    });
-    return;
-  }
-  const storedHash = String(row.password_hash || "");
-  if (!storedHash || !storedHash.startsWith("scrypt$") || !verifyPassword(password, storedHash)) {
-    res.status(401).json({
-      error: "E-mail ou senha inv\xE1lidos.",
-      code: "INVALID_CREDENTIALS"
-    });
-    return;
-  }
-  recalculateRankingsInDb();
-  const updatedRow = db.prepare("SELECT * FROM participants WHERE id = ?").get(String(row.id));
-  const user = mapParticipantRow(updatedRow);
-  const sessionToken = createSessionInDb({
-    userId: user.id,
-    email: user.email,
-    role: user.role || "PARTICIPANT"
-  });
-  res.json({
-    token: sessionToken.token,
-    expiresAt: sessionToken.expiresAt,
-    user,
-    message: `Sess\xE3o autenticada para ${user.name} (${user.role}).`
-  });
-});
-app.post("/api/auth/admin/login", adminLoginRateLimiter, (req, res) => {
-  const { email, password } = req.body;
-  const cleanEmail = (email || "").trim().toLowerCase();
-  if (!cleanEmail || !password) {
-    res.status(400).json({
-      error: "Informe o e-mail e a senha administrativa."
-    });
-    return;
-  }
-  const row = db.prepare("SELECT * FROM participants WHERE LOWER(email) = ?").get(cleanEmail);
-  if (!row) {
-    res.status(401).json({
-      error: "Credenciais administrativas inv\xE1lidas."
-    });
-    return;
-  }
-  const dbRole = String(row.role || "").toUpperCase();
-  if (dbRole !== "ADMIN") {
-    res.status(403).json({
-      error: "Acesso negado (HTTP 403): esta conta possui perfil PARTICIPANT e n\xE3o tem autoriza\xE7\xE3o para acessar o Painel Administrativo.",
-      code: "FORBIDDEN_PARTICIPANT_ACCOUNT"
-    });
-    return;
-  }
-  const storedHash = String(row.password_hash || "");
-  if (!verifyPassword(password, storedHash)) {
-    res.status(401).json({
-      error: "Credenciais administrativas inv\xE1lidas."
-    });
-    return;
-  }
-  const adminUser = mapParticipantRow(row);
-  const sessionToken = createSessionInDb({
-    userId: adminUser.id,
-    email: adminUser.email,
-    role: "ADMIN"
-  });
-  res.json({
-    token: sessionToken.token,
-    expiresAt: sessionToken.expiresAt,
-    user: adminUser,
-    message: `Autentica\xE7\xE3o administrativa confirmada para ${adminUser.name}.`
-  });
-});
-app.post("/api/auth/logout", (req, res) => {
-  const rawToken = extractBearerToken(req);
-  if (rawToken) {
-    revokeSessionTokenInDb(rawToken);
-  }
-  db.prepare("UPDATE participants SET is_current_session = 0").run();
-  res.json({
-    success: true,
-    message: "Sess\xE3o encerrada e token invalidado no servidor."
-  });
-});
-function normalizeAndValidateBrazilianPhone(raw) {
+function normalizeAndValidateBrazilianPhone2(raw) {
   const rawStr = typeof raw === "string" || typeof raw === "number" ? String(raw) : "";
   let digits = rawStr.replace(/\D/g, "");
   if ((digits.length === 12 || digits.length === 13) && digits.startsWith("55")) {
@@ -4687,7 +17324,7 @@ function registerParticipantInDb(targetDb, payload, hooks) {
   }
   const effectivePrivacyVersion = privacyCheck.version;
   const privacyNoticeAcceptedAt = privacyCheck.acceptedAt;
-  const phoneCheck = normalizeAndValidateBrazilianPhone(phone);
+  const phoneCheck = normalizeAndValidateBrazilianPhone2(phone);
   if (!phoneCheck.ok) {
     return {
       ok: false,
@@ -4701,7 +17338,7 @@ function registerParticipantInDb(targetDb, payload, hooks) {
   const cleanEmail = (email || `visitante.${Date.now()}@summit2026.br`).trim().toLowerCase();
   const nickname = cleanName.split(/\s+/)[0];
   const initials = cleanName.split(/\s+/).map((p) => p[0]).join("").slice(0, 2).toUpperCase();
-  const passwordHash = password ? hashPassword(password) : hashPassword(crypto3.randomUUID());
+  const passwordHash = password ? hashPassword(password) : hashPassword(crypto7.randomUUID());
   const newId = `part-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const nowStr = (/* @__PURE__ */ new Date()).toLocaleString("pt-BR", {
     day: "2-digit",
@@ -4779,60 +17416,9 @@ function registerParticipantInDb(targetDb, payload, hooks) {
     message: "Cadastro gravado com sucesso no banco de dados SQLite!"
   };
 }
-app.post("/api/auth/register", registerRateLimiter, (req, res) => {
-  const result = registerParticipantInDb(
-    db,
-    req.body || {},
-    {
-      onAfterInsert: (newId) => {
-        ensureParticipantFirstMissionUnlockedInDb(newId);
-        recalculateRankingsInDb();
-      },
-      createSession: (params) => createSessionInDb(params)
-    }
-  );
-  if (!result.ok) {
-    res.status(result.httpStatus).json({
-      error: result.error,
-      code: result.code
-    });
-    return;
-  }
-  res.status(result.httpStatus).json({
-    token: result.token,
-    expiresAt: result.expiresAt,
-    user: result.user,
-    message: result.message
-  });
-});
-app.post("/api/auth/recover-password", (req, res) => {
-  const { email } = req.body;
-  res.json({
-    message: `Instru\xE7\xF5es de redefini\xE7\xE3o registradas para ${email} no servidor Express/SQLite.`
-  });
-});
-app.get("/api/participants", requireAdmin, (_req, res) => {
-  recalculateRankingsInDb();
-  const rows = db.prepare(
-    "SELECT * FROM participants WHERE UPPER(role) = 'PARTICIPANT' ORDER BY ranking_position ASC"
-  ).all();
-  res.json(rows.map(mapParticipantRow));
-});
-app.get("/api/participants/me", requireAuth, (req, res) => {
-  recalculateRankingsInDb();
-  const current = getAuthenticatedUserById(req.authSession.userId);
-  if (!current) {
-    res.status(401).json({
-      error: "Sess\xE3o inv\xE1lida ou usu\xE1rio n\xE3o encontrado.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  res.json(current);
-});
-var EMAIL_VALIDATION_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-var MIN_PASSWORD_LENGTH = 6;
-function computeInitialsFromName(name) {
+var EMAIL_VALIDATION_REGEX3 = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+var MIN_PASSWORD_LENGTH3 = 6;
+function computeInitialsFromName2(name) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return "PS";
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
@@ -4875,7 +17461,7 @@ function updateParticipantProfileInDb(targetDb, participantId, rawBody, options)
     };
   }
   const rawEmail = rawBody.email !== void 0 ? String(rawBody.email).trim().toLowerCase() : current.email.toLowerCase();
-  if (!rawEmail || !EMAIL_VALIDATION_REGEX.test(rawEmail)) {
+  if (!rawEmail || !EMAIL_VALIDATION_REGEX3.test(rawEmail)) {
     return {
       ok: false,
       httpStatus: 400,
@@ -4894,7 +17480,7 @@ function updateParticipantProfileInDb(targetDb, participantId, rawBody, options)
   }
   let nextPhone = current.phone ?? null;
   if (rawBody.phone !== void 0) {
-    const phoneCheck = normalizeAndValidateBrazilianPhone(rawBody.phone);
+    const phoneCheck = normalizeAndValidateBrazilianPhone2(rawBody.phone);
     if (!phoneCheck.ok) {
       return {
         ok: false,
@@ -4919,12 +17505,12 @@ function updateParticipantProfileInDb(targetDb, participantId, rawBody, options)
         error: "Informe sua senha atual para definir uma nova senha."
       };
     }
-    if (!newPassword || newPassword.length < MIN_PASSWORD_LENGTH) {
+    if (!newPassword || newPassword.length < MIN_PASSWORD_LENGTH3) {
       return {
         ok: false,
         httpStatus: 400,
         code: "WEAK_PASSWORD",
-        error: `A nova senha deve conter pelo menos ${MIN_PASSWORD_LENGTH} caracteres.`
+        error: `A nova senha deve conter pelo menos ${MIN_PASSWORD_LENGTH3} caracteres.`
       };
     }
     if (newPassword !== confirmNewPassword) {
@@ -4947,7 +17533,7 @@ function updateParticipantProfileInDb(targetDb, participantId, rawBody, options)
     nextPasswordHash = hashPassword(newPassword);
   }
   const nextNickname = rawBody.nickname !== void 0 && String(rawBody.nickname).trim().length > 0 ? String(rawBody.nickname).trim() : rawName.split(/\s+/)[0];
-  const nextAvatar = computeInitialsFromName(rawName);
+  const nextAvatar = computeInitialsFromName2(rawName);
   targetDb.exec("BEGIN IMMEDIATE TRANSACTION;");
   try {
     if (nextPasswordHash) {
@@ -4973,121 +17559,15 @@ function updateParticipantProfileInDb(targetDb, participantId, rawBody, options)
     message: nextPasswordHash ? "Dados cadastrais e senha atualizados com sucesso." : "Dados cadastrais atualizados com sucesso."
   };
 }
-app.put("/api/participants/me", requireAuth, (req, res) => {
-  const rawBody = req.body || {};
-  const session = req.authSession;
-  const current = getAuthenticatedUserById(session.userId);
-  if (!current) {
-    res.status(401).json({
-      error: "N\xE3o autenticado. Fa\xE7a login para atualizar seus dados.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  const result = updateParticipantProfileInDb(db, current.id, rawBody, {
-    allowAdminFields: session.role === "ADMIN"
-  });
-  if (!result.ok) {
-    res.status(result.httpStatus).json({
-      error: result.error,
-      code: result.code
-    });
-    return;
-  }
-  recalculateRankingsInDb();
-  res.json({
-    ok: true,
-    participant: result.participant,
-    passwordChanged: result.passwordChanged,
-    message: result.message
-  });
-});
-var CURRENT_IMAGE_CONSENT_VERSION = "v2-2026-11";
-var CURRENT_IMAGE_CONSENT_TEXT = "Autorizo, de forma livre, opcional e revog\xE1vel a qualquer momento (LGPD, Art. 7\xBA, I), a divulga\xE7\xE3o institucional de fotos e v\xEDdeos registrados durante o Desafio Global Summit 2026 nos canais oficiais do evento e das startups participantes (Ex Devedor, Sign e Editora Escreva). As evid\xEAncias enviadas para valida\xE7\xE3o de miss\xF5es permanecem privadas e minha participa\xE7\xE3o ou pontua\xE7\xE3o n\xE3o dependem desta autoriza\xE7\xE3o.";
-app.get("/api/participants/me/image-consent", requireAuth, (req, res) => {
-  const current = getAuthenticatedUserById(req.authSession.userId);
-  if (!current) {
-    res.status(401).json({
-      error: "Sess\xE3o inv\xE1lida ou usu\xE1rio n\xE3o encontrado.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  res.json({
-    authorized: Boolean(current.imagePublicityConsent),
-    updatedAt: current.imagePublicityConsentUpdatedAt ?? null,
-    version: current.imagePublicityConsentVersion ?? null,
-    currentVersion: CURRENT_IMAGE_CONSENT_VERSION,
-    consentText: CURRENT_IMAGE_CONSENT_TEXT,
-    optional: true,
-    legalBasis: "Consentimento livre, informado e revog\xE1vel (LGPD, Art. 7\xBA, I)",
-    validationNote: "O envio de evid\xEAncias para valida\xE7\xE3o de miss\xF5es independe desta autoriza\xE7\xE3o e permanece privado."
-  });
-});
-app.put("/api/participants/me/image-consent", requireAuth, (req, res) => {
-  const { authorized } = req.body || {};
-  if (typeof authorized !== "boolean") {
-    res.status(400).json({
-      error: 'Informe o campo booleano "authorized" (true ou false).',
-      code: "INVALID_CONSENT_VALUE"
-    });
-    return;
-  }
-  const userId = req.authSession.userId;
-  const current = getAuthenticatedUserById(userId);
-  if (!current) {
-    res.status(401).json({
-      error: "Sess\xE3o inv\xE1lida ou usu\xE1rio n\xE3o encontrado.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-  db.prepare(
-    `UPDATE participants
-     SET image_publicity_consent = ?,
-         image_publicity_consent_updated_at = ?,
-         image_publicity_consent_version = ?
-     WHERE id = ?`
-  ).run(authorized ? 1 : 0, updatedAt, CURRENT_IMAGE_CONSENT_VERSION, userId);
-  res.json({
-    ok: true,
-    authorized,
-    updatedAt,
-    version: CURRENT_IMAGE_CONSENT_VERSION,
-    message: authorized ? "Autoriza\xE7\xE3o opcional para divulga\xE7\xE3o p\xFAblica de imagem registrada com sucesso." : "Autoriza\xE7\xE3o para divulga\xE7\xE3o p\xFAblica de imagem revogada. A revoga\xE7\xE3o n\xE3o impede sua participa\xE7\xE3o nem o envio de evid\xEAncias."
-  });
-});
-app.patch("/api/participants/:id/role", requireAdmin, (_req, res) => {
-  res.status(403).json({
-    error: "Opera\xE7\xE3o bloqueada: promo\xE7\xE3o de contas a ADMIN s\xF3 pode ser realizada via script seguro de provisionamento no servidor.",
-    code: "ROLE_MUTATION_RESTRICTED"
-  });
-});
-app.patch("/api/participants/:id/status", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const { status, role } = req.body;
-  if (role !== void 0) {
-    res.status(403).json({
-      error: "N\xE3o \xE9 permitido alterar o papel (role) de usu\xE1rios por este endpoint."
-    });
-    return;
-  }
-  db.prepare("UPDATE participants SET status = ? WHERE id = ?").run(status, id);
-  const rows = db.prepare(
-    "SELECT * FROM participants WHERE UPPER(role) = 'PARTICIPANT' ORDER BY ranking_position ASC"
-  ).all();
-  res.json(rows.map(mapParticipantRow));
-});
 function resetParticipantPasswordInDb(targetDb, params) {
   const newPassword = typeof params.newPassword === "string" ? params.newPassword : "";
   const confirmPassword = typeof params.confirmPassword === "string" ? params.confirmPassword : "";
-  if (!newPassword || newPassword.length < MIN_PASSWORD_LENGTH) {
+  if (!newPassword || newPassword.length < MIN_PASSWORD_LENGTH3) {
     return {
       ok: false,
       httpStatus: 400,
       code: "WEAK_PASSWORD",
-      error: `A nova senha deve conter pelo menos ${MIN_PASSWORD_LENGTH} caracteres.`
+      error: `A nova senha deve conter pelo menos ${MIN_PASSWORD_LENGTH3} caracteres.`
     };
   }
   if (newPassword !== confirmPassword) {
@@ -5146,946 +17626,6 @@ function resetParticipantPasswordInDb(targetDb, params) {
     message: "Senha do participante redefinida com sucesso e sess\xF5es anteriores revogadas."
   };
 }
-app.post("/api/participants/:id/reset-password", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const body = req.body || {};
-  const adminId = req.authSession.userId;
-  const result = resetParticipantPasswordInDb(db, {
-    adminId,
-    participantId: id,
-    newPassword: body.newPassword,
-    confirmPassword: body.confirmPassword
-  });
-  if (!result.ok) {
-    res.status(result.httpStatus).json({
-      ok: false,
-      error: result.error,
-      code: result.code
-    });
-    return;
-  }
-  res.status(200).json({
-    ok: true,
-    participantId: result.participantId,
-    sessionsRevoked: result.sessionsRevoked,
-    updatedAt: result.updatedAt,
-    message: result.message
-  });
-});
-app.get("/api/startups", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  const isAdmin = session?.role === "ADMIN";
-  const rows = isAdmin ? db.prepare("SELECT * FROM startups").all() : db.prepare("SELECT * FROM startups WHERE active = 1").all();
-  res.json(rows.map(mapStartupRow));
-});
-app.post("/api/startups", requireAdmin, (req, res) => {
-  const payload = req.body;
-  const newId = `st-${Date.now()}`;
-  db.prepare(`
-    INSERT INTO startups (
-      id, name, short_name, tagline, description, category,
-      solution_presentation, booth_number, logo_text, available_points,
-      active, is_configurable_guest, website
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    newId,
-    payload.name,
-    payload.shortName || payload.name,
-    payload.tagline || "",
-    payload.description || "",
-    payload.category || "Ecossistema",
-    payload.solutionPresentation || "",
-    payload.boothNumber || "Pavilh\xE3o Inova\xE7\xE3o",
-    payload.logoText || "START",
-    Number(payload.availablePoints || 500),
-    payload.active === false ? 0 : 1,
-    payload.isConfigurableGuest ? 1 : 0,
-    payload.website || null
-  );
-  const created = db.prepare("SELECT * FROM startups WHERE id = ?").get(newId);
-  res.status(201).json(mapStartupRow(created));
-});
-app.put("/api/startups/:id", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const existingRow = db.prepare("SELECT * FROM startups WHERE id = ?").get(id);
-  if (!existingRow) {
-    res.status(404).json({ error: "Startup n\xE3o encontrada" });
-    return;
-  }
-  const current = mapStartupRow(existingRow);
-  const u = req.body;
-  db.prepare(`
-    UPDATE startups
-    SET name = ?, short_name = ?, tagline = ?, description = ?,
-        category = ?, solution_presentation = ?, booth_number = ?,
-        logo_text = ?, available_points = ?, active = ?
-    WHERE id = ?
-  `).run(
-    u.name ?? current.name,
-    u.shortName ?? current.shortName,
-    u.tagline ?? current.tagline,
-    u.description ?? current.description,
-    u.category ?? current.category,
-    u.solutionPresentation ?? current.solutionPresentation,
-    u.boothNumber ?? current.boothNumber,
-    u.logoText ?? current.logoText,
-    Number(u.availablePoints ?? current.availablePoints),
-    u.active ?? current.active ? 1 : 0,
-    id
-  );
-  const rows = db.prepare("SELECT * FROM startups").all();
-  res.json(rows.map(mapStartupRow));
-});
-app.patch("/api/startups/:id/toggle", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  db.prepare("UPDATE startups SET active = CASE WHEN active = 1 THEN 0 ELSE 1 END WHERE id = ?").run(
-    id
-  );
-  const rows = db.prepare("SELECT * FROM startups").all();
-  res.json(rows.map(mapStartupRow));
-});
-app.delete("/api/startups/:id", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  db.prepare("DELETE FROM startups WHERE id = ?").run(id);
-  const rows = db.prepare("SELECT * FROM startups").all();
-  res.json(rows.map(mapStartupRow));
-});
-app.get("/api/missions", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  if (session?.role === "ADMIN") {
-    const rows = db.prepare(
-      "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-    ).all();
-    res.json(rows.map(mapMissionRow));
-    return;
-  }
-  if (session?.role === "PARTICIPANT") {
-    const participant = getAuthenticatedUserById(session.userId);
-    if (participant) {
-      res.json(getParticipantMissionsFromDb(participant));
-      return;
-    }
-  }
-  const publicRows = db.prepare(
-    "SELECT * FROM missions WHERE active = 1 ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-  ).all();
-  res.json(publicRows.map(mapMissionRow));
-});
-app.post("/api/missions", requireAdmin, (req, res) => {
-  const p = req.body;
-  const isOfficial = p.missionType === "official" || p.missionType !== "extra" && p.sequenceOrder !== null && p.sequenceOrder !== void 0 && p.sequenceOrder !== "";
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    let sequenceOrder = null;
-    if (isOfficial) {
-      if (hasOfficialCircuitStartedInDb(db)) {
-        db.exec("ROLLBACK;");
-        res.status(409).json({
-          error: "O circuito oficial j\xE1 foi iniciado por participantes. A cria\xE7\xE3o de novas miss\xF5es oficiais est\xE1 bloqueada.",
-          code: "CIRCUIT_LOCKED"
-        });
-        return;
-      }
-      const parsedSeq = Number(p.sequenceOrder);
-      if (!Number.isInteger(parsedSeq) || parsedSeq < 1) {
-        db.exec("ROLLBACK;");
-        res.status(400).json({
-          error: "A ordem sequencial \xE9 obrigat\xF3ria e deve ser um n\xFAmero inteiro positivo para miss\xF5es do circuito oficial.",
-          code: "INVALID_SEQUENCE_ORDER"
-        });
-        return;
-      }
-      const trackKeyForInsert = p.trackId ? String(p.trackId).trim() : null;
-      const existingSeq = db.prepare(
-        "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? LIMIT 1"
-      ).get(trackKeyForInsert || "default", parsedSeq);
-      if (existingSeq) {
-        db.exec("ROLLBACK;");
-        res.status(409).json({
-          error: `A posi\xE7\xE3o ${parsedSeq} j\xE1 est\xE1 ocupada pela miss\xE3o "${existingSeq.title}". Escolha outra ordem sequencial.`,
-          code: "SEQUENCE_ORDER_DUPLICATE"
-        });
-        return;
-      }
-      sequenceOrder = parsedSeq;
-    }
-    const parsedTimerMinutes = p.timerMinutes !== null && p.timerMinutes !== void 0 && p.timerMinutes !== "" ? Math.max(1, Math.min(30, Math.trunc(Number(p.timerMinutes)))) : null;
-    const parsedRelativeWeight = p.relativeWeight !== null && p.relativeWeight !== void 0 && p.relativeWeight !== "" ? Math.max(1, Math.trunc(Number(p.relativeWeight))) : 10;
-    const parsedMaxVideoSeconds = p.maxVideoSeconds !== null && p.maxVideoSeconds !== void 0 && p.maxVideoSeconds !== "" ? Math.max(1, Math.min(300, Math.trunc(Number(p.maxVideoSeconds)))) : null;
-    const trackIdValue = p.trackId ? String(p.trackId).trim() : null;
-    const allowSharedEvidence = Boolean(p.allowSharedEvidence) ? 1 : 0;
-    const externalLink = p.externalLink ? String(p.externalLink).trim() : null;
-    const points = isOfficial ? 0 : Number(p.points || 200);
-    const unlockPoints = 0;
-    const completionPoints = isOfficial ? 0 : points;
-    const maxSpeedBonus = 0;
-    const requiresEvidence = Boolean(p.requiresEvidence) ? 1 : 0;
-    const rawEvidenceType = String(p.evidenceType || "").toLowerCase();
-    const validEvTypes = [
-      "photo",
-      "print",
-      "video",
-      "photo_or_video",
-      "text",
-      "file",
-      "both"
-    ];
-    const evidenceType = requiresEvidence ? validEvTypes.includes(rawEvidenceType) ? rawEvidenceType : "photo" : null;
-    const newId = `ms-${Date.now()}`;
-    const timerEnabledVal = p.timerEnabled === false ? 0 : 1;
-    const availableFromVal = p.availableFrom && String(p.availableFrom).trim() ? String(p.availableFrom).trim() : null;
-    db.prepare(`
-      INSERT INTO missions (
-        id, title, description, startup_id, startup_name, category,
-        points, estimated_time, status, period, completion_criteria,
-        active, qr_code_required, quiz_questions_json,
-        sequence_order, track_id, relative_weight, timer_minutes,
-        unlock_points, completion_points, max_speed_bonus,
-        requires_evidence, evidence_type, max_video_seconds,
-        allow_shared_evidence, external_link, available_from, timer_enabled
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      newId,
-      p.title,
-      p.description,
-      p.startupId,
-      p.startupName,
-      p.category,
-      points,
-      p.estimatedTime || "4 min",
-      p.status || "Dispon\xEDvel",
-      p.period || "24 a 26/11/2026",
-      p.completionCriteria || "",
-      p.active === false ? 0 : 1,
-      p.qrCodeRequired || null,
-      p.quizQuestions ? JSON.stringify(p.quizQuestions) : null,
-      sequenceOrder,
-      trackIdValue,
-      parsedRelativeWeight,
-      parsedTimerMinutes,
-      unlockPoints,
-      completionPoints,
-      maxSpeedBonus,
-      requiresEvidence,
-      evidenceType,
-      parsedMaxVideoSeconds,
-      allowSharedEvidence,
-      externalLink,
-      availableFromVal,
-      timerEnabledVal
-    );
-    if (isOfficial && p.active !== false) {
-      compactCircuitSequencesInDb(db);
-      recalculateCircuitMissionPointsInDb(db);
-    }
-    db.exec("COMMIT;");
-    const created = db.prepare("SELECT * FROM missions WHERE id = ?").get(newId);
-    res.status(201).json(mapMissionRow(created));
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
-});
-app.put("/api/missions/:id", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    const row = db.prepare("SELECT * FROM missions WHERE id = ?").get(id);
-    if (!row) {
-      db.exec("ROLLBACK;");
-      res.status(404).json({ error: "Miss\xE3o n\xE3o encontrada" });
-      return;
-    }
-    const current = mapMissionRow(row);
-    const u = req.body;
-    const currentIsOfficial = current.sequenceOrder !== null && current.sequenceOrder !== void 0;
-    const isStarted = hasOfficialCircuitStartedInDb(db);
-    const validEvTypes = [
-      "photo",
-      "print",
-      "video",
-      "photo_or_video",
-      "text",
-      "file",
-      "both"
-    ];
-    if (isStarted) {
-      if (currentIsOfficial) {
-        if (u.missionType === "extra" || u.sequenceOrder === null && u.missionType !== "official") {
-          db.exec("ROLLBACK;");
-          res.status(409).json({
-            error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido rebaixar uma miss\xE3o oficial para extra.",
-            code: "CIRCUIT_LOCKED"
-          });
-          return;
-        }
-        if (u.sequenceOrder !== void 0 && u.sequenceOrder !== null && Number(u.sequenceOrder) !== current.sequenceOrder) {
-          db.exec("ROLLBACK;");
-          res.status(409).json({
-            error: "O circuito oficial j\xE1 foi iniciado por participantes. A ordem sequencial das miss\xF5es oficiais est\xE1 bloqueada.",
-            code: "CIRCUIT_LOCKED"
-          });
-          return;
-        }
-        if (u.active !== void 0 && Boolean(u.active) !== Boolean(current.active)) {
-          db.exec("ROLLBACK;");
-          res.status(409).json({
-            error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido desativar ou alterar o status ativo de miss\xF5es oficiais.",
-            code: "CIRCUIT_LOCKED"
-          });
-          return;
-        }
-        let nextOfficialTimerMinutes = current.timerMinutes ?? null;
-        if (u.timerMinutes !== void 0) {
-          const requestedTimerMinutes = u.timerMinutes === null || u.timerMinutes === "" ? null : Math.trunc(Number(u.timerMinutes));
-          if (requestedTimerMinutes !== null && (isNaN(requestedTimerMinutes) || requestedTimerMinutes < MIN_MISSION_TIMER_MINUTES || requestedTimerMinutes > MAX_MISSION_TIMER_MINUTES)) {
-            db.exec("ROLLBACK;");
-            res.status(400).json({
-              error: `O tempo do cron\xF4metro deve ser um n\xFAmero inteiro entre ${MIN_MISSION_TIMER_MINUTES} e ${MAX_MISSION_TIMER_MINUTES} minutos (ou vazio para herdar o padr\xE3o global).`
-            });
-            return;
-          }
-          if (requestedTimerMinutes !== (current.timerMinutes ?? null)) {
-            if (hasActiveInProgressTimerForMissionInDb(db, id)) {
-              db.exec("ROLLBACK;");
-              res.status(409).json({
-                error: "H\xE1 participante(s) com o cron\xF4metro desta miss\xE3o em andamento neste momento. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo.",
-                code: "MISSION_TIMER_IN_PROGRESS"
-              });
-              return;
-            }
-            nextOfficialTimerMinutes = requestedTimerMinutes;
-          }
-        }
-        if (u.completionCriteria !== void 0 && String(u.completionCriteria).trim() !== String(current.completionCriteria).trim()) {
-          db.exec("ROLLBACK;");
-          res.status(409).json({
-            error: "O circuito oficial j\xE1 foi iniciado por participantes. Os crit\xE9rios de conclus\xE3o das miss\xF5es oficiais est\xE3o bloqueados.",
-            code: "CIRCUIT_LOCKED"
-          });
-          return;
-        }
-        if (u.requiresEvidence !== void 0 && Boolean(u.requiresEvidence) !== Boolean(current.requiresEvidence) || u.evidenceType !== void 0 && (u.evidenceType || void 0) !== (current.evidenceType || void 0)) {
-          db.exec("ROLLBACK;");
-          res.status(409).json({
-            error: "O circuito oficial j\xE1 foi iniciado por participantes. A configura\xE7\xE3o de evid\xEAncia das miss\xF5es oficiais est\xE1 bloqueada.",
-            code: "CIRCUIT_LOCKED"
-          });
-          return;
-        }
-        if (u.points !== void 0 && Number(u.points) !== current.points) {
-          db.exec("ROLLBACK;");
-          res.status(409).json({
-            error: "O circuito oficial j\xE1 foi iniciado por participantes. A pontua\xE7\xE3o das miss\xF5es oficiais \xE9 gerenciada dinamicamente pelo sistema.",
-            code: "CIRCUIT_LOCKED"
-          });
-          return;
-        }
-        db.prepare(`
-          UPDATE missions
-          SET title = ?, description = ?, timer_minutes = ?
-          WHERE id = ?
-        `).run(
-          u.title ?? current.title,
-          u.description ?? current.description,
-          nextOfficialTimerMinutes,
-          id
-        );
-        db.exec("COMMIT;");
-        const rows2 = db.prepare(
-          "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-        ).all();
-        res.json(rows2.map(mapMissionRow));
-        return;
-      } else {
-        const wantsOfficial = u.missionType === "official" || u.sequenceOrder !== void 0 && u.sequenceOrder !== null && u.sequenceOrder !== "";
-        if (wantsOfficial) {
-          db.exec("ROLLBACK;");
-          res.status(409).json({
-            error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido promover miss\xF5es extras para o circuito oficial.",
-            code: "CIRCUIT_LOCKED"
-          });
-          return;
-        }
-        const parsedTimerMinutes2 = u.timerMinutes !== void 0 ? u.timerMinutes !== null && u.timerMinutes !== "" ? Math.max(1, Math.min(30, Math.trunc(Number(u.timerMinutes)))) : null : current.timerMinutes ?? null;
-        const nextExtraRequiresEvidence = u.requiresEvidence !== void 0 ? Boolean(u.requiresEvidence) ? 1 : 0 : current.requiresEvidence ? 1 : 0;
-        const rawExtraEvType = String(u.evidenceType ?? current.evidenceType ?? "").toLowerCase();
-        const nextExtraEvidenceType = nextExtraRequiresEvidence ? rawExtraEvType === "photo" || rawExtraEvType === "file" || rawExtraEvType === "both" ? rawExtraEvType : "photo" : null;
-        db.prepare(`
-          UPDATE missions
-          SET title = ?, description = ?, startup_id = ?, startup_name = ?,
-              category = ?, points = ?, estimated_time = ?, status = ?,
-              period = ?, completion_criteria = ?, active = ?,
-              sequence_order = NULL, timer_minutes = ?,
-              requires_evidence = ?, evidence_type = ?
-          WHERE id = ?
-        `).run(
-          u.title ?? current.title,
-          u.description ?? current.description,
-          u.startupId ?? current.startupId,
-          u.startupName ?? current.startupName,
-          u.category ?? current.category,
-          Number(u.points ?? current.points),
-          u.estimatedTime ?? current.estimatedTime,
-          u.status ?? current.status,
-          u.period ?? current.period,
-          u.completionCriteria ?? current.completionCriteria,
-          u.active ?? current.active ? 1 : 0,
-          parsedTimerMinutes2,
-          nextExtraRequiresEvidence,
-          nextExtraEvidenceType,
-          id
-        );
-        db.exec("COMMIT;");
-        const rows2 = db.prepare(
-          "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-        ).all();
-        res.json(rows2.map(mapMissionRow));
-        return;
-      }
-    }
-    let newSequenceOrder = current.sequenceOrder ?? null;
-    if (u.missionType === "extra") {
-      newSequenceOrder = null;
-    } else if (u.missionType === "official" || u.sequenceOrder !== void 0 && u.sequenceOrder !== null && u.sequenceOrder !== "") {
-      const parsedSeq = Number(u.sequenceOrder);
-      if (!Number.isInteger(parsedSeq) || parsedSeq < 1) {
-        db.exec("ROLLBACK;");
-        res.status(400).json({
-          error: "A ordem sequencial deve ser um n\xFAmero inteiro positivo para miss\xF5es do circuito oficial.",
-          code: "INVALID_SEQUENCE_ORDER"
-        });
-        return;
-      }
-      const nextTrackKey = u.trackId !== void 0 ? String(u.trackId || "default") : String(current.trackId || "default");
-      const duplicate = db.prepare(
-        "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND id != ? LIMIT 1"
-      ).get(nextTrackKey, parsedSeq, id);
-      if (duplicate) {
-        db.exec("ROLLBACK;");
-        res.status(409).json({
-          error: `A posi\xE7\xE3o ${parsedSeq} j\xE1 est\xE1 ocupada pela miss\xE3o "${duplicate.title}". Escolha outra ordem sequencial.`,
-          code: "SEQUENCE_ORDER_DUPLICATE"
-        });
-        return;
-      }
-      newSequenceOrder = parsedSeq;
-    }
-    const parsedTimerMinutes = u.timerMinutes !== void 0 ? u.timerMinutes !== null && u.timerMinutes !== "" ? Math.max(1, Math.min(30, Math.trunc(Number(u.timerMinutes)))) : null : current.timerMinutes ?? null;
-    const parsedRelativeWeight = u.relativeWeight !== void 0 && u.relativeWeight !== null && u.relativeWeight !== "" ? Math.max(1, Math.trunc(Number(u.relativeWeight))) : current.relativeWeight ?? 10;
-    const parsedMaxVideoSeconds = u.maxVideoSeconds !== void 0 ? u.maxVideoSeconds !== null && u.maxVideoSeconds !== "" ? Math.max(1, Math.min(300, Math.trunc(Number(u.maxVideoSeconds)))) : null : current.maxVideoSeconds ?? null;
-    const nextTrackId = u.trackId !== void 0 ? u.trackId ? String(u.trackId).trim() : null : current.trackId ?? null;
-    const willBeActive = u.active ?? current.active ? 1 : 0;
-    if (willBeActive === 0 && newSequenceOrder !== null) {
-      newSequenceOrder = null;
-    }
-    const nextRequiresEvidence = u.requiresEvidence !== void 0 ? Boolean(u.requiresEvidence) ? 1 : 0 : current.requiresEvidence ? 1 : 0;
-    const rawNextEvType = String(u.evidenceType ?? current.evidenceType ?? "").toLowerCase();
-    const nextEvidenceType = nextRequiresEvidence ? validEvTypes.includes(rawNextEvType) ? rawNextEvType : "photo" : null;
-    const nextAvailableFrom = u.availableFrom !== void 0 ? u.availableFrom && String(u.availableFrom).trim() ? String(u.availableFrom).trim() : null : current.availableFrom ?? null;
-    const nextTimerEnabled = u.timerEnabled !== void 0 ? u.timerEnabled === false ? 0 : 1 : current.timerEnabled === false ? 0 : 1;
-    db.prepare(`
-      UPDATE missions
-      SET title = ?, description = ?, startup_id = ?, startup_name = ?,
-          category = ?, points = ?, estimated_time = ?, status = ?,
-          period = ?, completion_criteria = ?, active = ?,
-          sequence_order = ?, track_id = ?, relative_weight = ?, timer_minutes = ?,
-          requires_evidence = ?, evidence_type = ?, max_video_seconds = ?, available_from = ?,
-          timer_enabled = ?
-      WHERE id = ?
-    `).run(
-      u.title ?? current.title,
-      u.description ?? current.description,
-      u.startupId ?? current.startupId,
-      u.startupName ?? current.startupName,
-      u.category ?? current.category,
-      Number(u.points ?? current.points),
-      u.estimatedTime ?? current.estimatedTime,
-      u.status ?? current.status,
-      u.period ?? current.period,
-      u.completionCriteria ?? current.completionCriteria,
-      willBeActive,
-      newSequenceOrder,
-      nextTrackId,
-      parsedRelativeWeight,
-      parsedTimerMinutes,
-      nextRequiresEvidence,
-      nextEvidenceType,
-      parsedMaxVideoSeconds,
-      nextAvailableFrom,
-      nextTimerEnabled,
-      id
-    );
-    const hasOfficial = db.prepare(
-      "SELECT COUNT(*) as count FROM missions WHERE active = 1 AND sequence_order IS NOT NULL"
-    ).get();
-    if (hasOfficial.count > 0) {
-      compactCircuitSequencesInDb(db);
-      recalculateCircuitMissionPointsInDb(db);
-    }
-    db.exec("COMMIT;");
-    const rows = db.prepare(
-      "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-    ).all();
-    res.json(rows.map(mapMissionRow));
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
-});
-function startMissionForParticipant(participantId, missionId) {
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    const eligibility = assertParticipantEligibleForCompetition(db, participantId);
-    if (!eligibility.ok) {
-      db.exec("ROLLBACK;");
-      return {
-        ok: false,
-        httpStatus: eligibility.httpStatus,
-        errorCode: eligibility.code,
-        error: eligibility.error
-      };
-    }
-    ensureParticipantFirstMissionUnlockedInDb(participantId);
-    const missionRow = db.prepare("SELECT * FROM missions WHERE id = ? LIMIT 1").get(missionId);
-    if (!missionRow || !missionRow.active || missionRow.sequence_order === null) {
-      db.exec("ROLLBACK;");
-      return {
-        ok: false,
-        httpStatus: 404,
-        errorCode: "MISSION_NOT_FOUND",
-        error: "Miss\xE3o n\xE3o encontrada ou inativa."
-      };
-    }
-    const seqOrder = Number(missionRow.sequence_order);
-    const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
-    if (seqOrder > 1) {
-      const prevMission = db.prepare(
-        "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND active = 1 LIMIT 1"
-      ).get(missionTrackKey, seqOrder - 1);
-      if (prevMission) {
-        const prevCompleteTx = findActiveTransactionByEventKeys(participantId, [
-          `COMPLETE:${participantId}:${prevMission.id}`,
-          `COMPLETE:${participantId}:${prevMission.id}:POST_SIM_REV`
-        ]);
-        const prevPm = db.prepare(
-          "SELECT status FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
-        ).get(participantId, prevMission.id);
-        const isPrevCompleted = Boolean(prevCompleteTx) || prevPm && String(prevPm.status) === "Conclu\xEDda";
-        if (!isPrevCompleted) {
-          db.exec("ROLLBACK;");
-          return {
-            ok: false,
-            httpStatus: 403,
-            errorCode: "MISSION_LOCKED",
-            error: `Miss\xE3o bloqueada: conclua e aguarde a aprova\xE7\xE3o da Miss\xE3o 0${seqOrder - 1} ("${prevMission.title}") para desbloquear esta miss\xE3o.`
-          };
-        }
-      }
-    }
-    const nowMs = Date.now();
-    const availabilityCheck = isMissionBeforeAvailableFrom(missionRow.available_from, nowMs);
-    if (availabilityCheck.blocked) {
-      db.exec("ROLLBACK;");
-      return {
-        ok: false,
-        httpStatus: 403,
-        errorCode: "MISSION_NOT_AVAILABLE_YET",
-        error: `Esta miss\xE3o estar\xE1 dispon\xEDvel somente a partir do hor\xE1rio autorizado (${availabilityCheck.availableFromIso}).`
-      };
-    }
-    const isTimerEnabled = missionRow.timer_enabled === void 0 || missionRow.timer_enabled === null ? true : Boolean(missionRow.timer_enabled);
-    if (!isTimerEnabled) {
-      db.exec("COMMIT;");
-      return {
-        ok: true,
-        mission: {
-          missionId,
-          status: "Dispon\xEDvel",
-          startedAtMs: null,
-          durationSeconds: 0,
-          targetEndAtMs: null,
-          elapsedSeconds: 0,
-          remainingSeconds: 0,
-          isExpired: false,
-          potentialSpeedBonus: 0,
-          serverTimeMs: nowMs
-        }
-      };
-    }
-    const otherActivePm = db.prepare(`
-        SELECT pm.mission_id, pm.target_end_at_ms, m.title
-        FROM participant_missions pm
-        INNER JOIN missions m ON m.id = pm.mission_id
-        WHERE pm.participant_id = ?
-          AND pm.status = 'Em andamento'
-          AND pm.mission_id != ?
-          AND m.active = 1
-        LIMIT 1
-      `).get(participantId, missionId);
-    if (otherActivePm) {
-      const otherTargetEnd = otherActivePm.target_end_at_ms ? Number(otherActivePm.target_end_at_ms) : null;
-      const otherIsStillRunning = otherTargetEnd === null || nowMs < otherTargetEnd;
-      if (otherIsStillRunning) {
-        db.exec("ROLLBACK;");
-        return {
-          ok: false,
-          httpStatus: 409,
-          errorCode: "ACTIVE_TIMER_CONFLICT",
-          error: `Voc\xEA j\xE1 possui uma miss\xE3o em andamento ("${otherActivePm.title}"). Envie a evid\xEAncia dela antes de iniciar outra miss\xE3o.`
-        };
-      }
-    }
-    const currentPm = db.prepare(
-      "SELECT * FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
-    ).get(participantId, missionId);
-    if (currentPm && String(currentPm.status) === "Conclu\xEDda") {
-      db.exec("ROLLBACK;");
-      return {
-        ok: false,
-        httpStatus: 409,
-        errorCode: "ALREADY_COMPLETED",
-        error: "Esta miss\xE3o j\xE1 foi conclu\xEDda anteriormente."
-      };
-    }
-    if (currentPm && String(currentPm.status) === "Aguardando valida\xE7\xE3o") {
-      db.exec("ROLLBACK;");
-      return {
-        ok: false,
-        httpStatus: 409,
-        errorCode: "AWAITING_VALIDATION",
-        error: "Sua evid\xEAncia j\xE1 foi enviada e est\xE1 aguardando an\xE1lise administrativa."
-      };
-    }
-    const durationSeconds = currentPm?.duration_seconds ? Number(currentPm.duration_seconds) : getMissionConfiguredDurationSeconds(missionId);
-    const targetEndAtMs = currentPm?.target_end_at_ms ? Number(currentPm.target_end_at_ms) : nowMs + durationSeconds * 1e3;
-    db.prepare(`
-      UPDATE participant_missions
-      SET status = 'Em andamento',
-          started_at_ms = COALESCE(started_at_ms, ?),
-          duration_seconds = COALESCE(duration_seconds, ?),
-          target_end_at_ms = COALESCE(target_end_at_ms, ?)
-      WHERE participant_id = ? AND mission_id = ?
-    `).run(nowMs, durationSeconds, targetEndAtMs, participantId, missionId);
-    const updatedPm = db.prepare(
-      "SELECT * FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
-    ).get(participantId, missionId);
-    const effectiveStartedAtMs = Number(updatedPm.started_at_ms || nowMs);
-    const effectiveDurationSeconds = Number(updatedPm.duration_seconds || durationSeconds);
-    const effectiveTargetEndAtMs = Number(updatedPm.target_end_at_ms || targetEndAtMs);
-    const elapsedSeconds = Math.max(0, Math.round((nowMs - effectiveStartedAtMs) / 1e3));
-    const remainingSeconds = Math.max(0, Math.ceil((effectiveTargetEndAtMs - nowMs) / 1e3));
-    const isExpired = remainingSeconds <= 0;
-    const rawBonus = missionRow.max_speed_bonus;
-    if (rawBonus === null || rawBonus === void 0 || !Number.isInteger(Number(rawBonus)) || Number(rawBonus) < 0) {
-      db.exec("ROLLBACK;");
-      return {
-        ok: false,
-        httpStatus: 500,
-        errorCode: "INVALID_CIRCUIT_SCORING",
-        error: `Erro cont\xE1bil: a miss\xE3o oficial "${missionRow.title}" n\xE3o possui max_speed_bonus din\xE2mico v\xE1lido no banco.`
-      };
-    }
-    const missionMaxBonus = Number(rawBonus);
-    const potentialSpeedBonus = isExpired ? 0 : Math.max(
-      0,
-      Math.min(missionMaxBonus, Math.round(missionMaxBonus * (remainingSeconds / effectiveDurationSeconds)))
-    );
-    db.exec("COMMIT;");
-    return {
-      ok: true,
-      httpStatus: 200,
-      data: {
-        success: true,
-        missionId,
-        status: "Em andamento",
-        startedAtMs: effectiveStartedAtMs,
-        durationSeconds: effectiveDurationSeconds,
-        targetEndAtMs: effectiveTargetEndAtMs,
-        serverTimeMs: nowMs,
-        elapsedSeconds,
-        remainingSeconds,
-        potentialSpeedBonus,
-        isExpired,
-        message: `Miss\xE3o "${missionRow.title}" iniciada! Tempo de execu\xE7\xE3o: ${Math.round(effectiveDurationSeconds / 60)} min.`
-      }
-    };
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
-}
-app.post("/api/missions/:id/start", requireParticipant, (req, res) => {
-  const { id } = req.params;
-  const participantId = req.authSession.userId;
-  const result = startMissionForParticipant(participantId, id);
-  if (!result.ok) {
-    res.status(result.httpStatus).json({
-      success: false,
-      errorCode: result.errorCode,
-      error: result.error
-    });
-    return;
-  }
-  res.json(result.data);
-});
-app.get("/api/missions/:id/timer", requireParticipant, (req, res) => {
-  const { id } = req.params;
-  const participantId = req.authSession.userId;
-  const pm = db.prepare(
-    "SELECT * FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
-  ).get(participantId, id);
-  const missionRow = db.prepare("SELECT * FROM missions WHERE id = ? LIMIT 1").get(id);
-  if (!missionRow) {
-    res.status(404).json({ error: "Miss\xE3o n\xE3o encontrada" });
-    return;
-  }
-  const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
-  const rawMaxBonus = missionRow.max_speed_bonus;
-  if (isOfficial && (rawMaxBonus === null || rawMaxBonus === void 0 || !Number.isInteger(Number(rawMaxBonus)) || Number(rawMaxBonus) < 0)) {
-    res.status(500).json({
-      error: `Erro cont\xE1bil: a miss\xE3o oficial "${missionRow.title}" n\xE3o possui max_speed_bonus din\xE2mico v\xE1lido no banco.`,
-      code: "INVALID_CIRCUIT_SCORING"
-    });
-    return;
-  }
-  const missionMaxBonus = isOfficial ? Number(rawMaxBonus) : Number.isInteger(Number(rawMaxBonus)) && Number(rawMaxBonus) >= 0 ? Number(rawMaxBonus) : 0;
-  const nowMs = Date.now();
-  const durationSeconds = pm?.duration_seconds ? Number(pm.duration_seconds) : getMissionConfiguredDurationSeconds(id);
-  if (!pm || !pm.started_at_ms) {
-    res.json({
-      missionId: id,
-      status: pm ? String(pm.status) : "Dispon\xEDvel",
-      startedAtMs: null,
-      durationSeconds,
-      targetEndAtMs: null,
-      serverTimeMs: nowMs,
-      elapsedSeconds: 0,
-      remainingSeconds: durationSeconds,
-      potentialSpeedBonus: missionMaxBonus,
-      speedBonusAwarded: 0,
-      isExpired: false
-    });
-    return;
-  }
-  const startedAtMs = Number(pm.started_at_ms);
-  const targetEndAtMs = pm.target_end_at_ms ? Number(pm.target_end_at_ms) : startedAtMs + durationSeconds * 1e3;
-  const isCompleted = String(pm.status) === "Conclu\xEDda";
-  let elapsedSeconds = 0;
-  let remainingSeconds = durationSeconds;
-  if (isCompleted && pm.completed_at_ms) {
-    elapsedSeconds = Math.max(0, Math.round((Number(pm.completed_at_ms) - startedAtMs) / 1e3));
-    remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
-  } else {
-    elapsedSeconds = Math.max(0, Math.round((nowMs - startedAtMs) / 1e3));
-    remainingSeconds = Math.max(0, Math.ceil((targetEndAtMs - nowMs) / 1e3));
-  }
-  const isExpired = remainingSeconds <= 0;
-  const potentialSpeedBonus = isCompleted ? 0 : isExpired ? 0 : Math.max(0, Math.min(missionMaxBonus, Math.round(missionMaxBonus * (remainingSeconds / durationSeconds))));
-  res.json({
-    missionId: id,
-    status: String(pm.status),
-    startedAtMs,
-    durationSeconds,
-    targetEndAtMs,
-    serverTimeMs: nowMs,
-    elapsedSeconds,
-    remainingSeconds,
-    potentialSpeedBonus,
-    speedBonusAwarded: Number(pm.speed_bonus_awarded || 0),
-    isExpired
-  });
-});
-app.patch("/api/missions/:id/status", requireParticipant, (req, res) => {
-  const { id } = req.params;
-  const { status } = req.body;
-  const currentParticipant = getAuthenticatedUserById(req.authSession.userId);
-  if (!currentParticipant) {
-    res.status(401).json({
-      success: false,
-      error: "Sess\xE3o de participante inv\xE1lida.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  const eligibility = assertParticipantEligibleForCompetition(db, currentParticipant.id);
-  if (!eligibility.ok) {
-    res.status(eligibility.httpStatus).json({
-      success: false,
-      errorCode: eligibility.code,
-      code: eligibility.code,
-      error: eligibility.error
-    });
-    return;
-  }
-  ensureParticipantFirstMissionUnlockedInDb(currentParticipant.id);
-  if (status !== "Em andamento") {
-    res.status(403).json({
-      success: false,
-      errorCode: "DIRECT_UNLOCK_FORBIDDEN",
-      error: "Opera\xE7\xE3o bloqueada: n\xE3o \xE9 permitido desbloquear ou concluir miss\xF5es diretamente. Siga a sequ\xEAncia obrigat\xF3ria."
-    });
-    return;
-  }
-  const result = startMissionForParticipant(currentParticipant.id, id);
-  if (!result.ok) {
-    res.status(result.httpStatus).json({
-      success: false,
-      errorCode: result.errorCode,
-      error: result.error
-    });
-    return;
-  }
-  const participantMissions = getParticipantMissionsFromDb(currentParticipant);
-  const updated = participantMissions.find((m) => m.id === id) || null;
-  res.json(updated);
-});
-app.post("/api/missions/:id/complete", requireParticipant, (req, res) => {
-  const { id } = req.params;
-  const participantId = req.authSession.userId;
-  const eligibility = assertParticipantEligibleForCompetition(db, participantId);
-  if (!eligibility.ok) {
-    res.status(eligibility.httpStatus).json({
-      success: false,
-      status: eligibility.code,
-      code: eligibility.code,
-      error: eligibility.error
-    });
-    return;
-  }
-  const missionCheck = db.prepare("SELECT id, title, requires_evidence, available_from FROM missions WHERE id = ? LIMIT 1").get(id);
-  if (missionCheck) {
-    const availCheck = isMissionBeforeAvailableFrom(missionCheck.available_from);
-    if (availCheck.blocked) {
-      res.status(403).json({
-        success: false,
-        status: "MISSION_NOT_AVAILABLE_YET",
-        code: "MISSION_NOT_AVAILABLE_YET",
-        availableFrom: availCheck.availableFromIso,
-        error: `A miss\xE3o "${missionCheck.title}" s\xF3 ser\xE1 liberada no hor\xE1rio autorizado do evento.`
-      });
-      return;
-    }
-  }
-  if (missionCheck && Boolean(missionCheck.requires_evidence)) {
-    res.status(400).json({
-      success: false,
-      status: "EVIDENCE_REQUIRED",
-      error: `A miss\xE3o "${missionCheck.title}" exige o envio e a aprova\xE7\xE3o administrativa de evid\xEAncia antes da conclus\xE3o.`
-    });
-    return;
-  }
-  const result = completeSequentialMissionInSql({
-    participantId,
-    missionId: id,
-    sourceType: "Miss\xE3o"
-  });
-  if (!result.ok) {
-    res.status(result.httpStatus).json({
-      success: false,
-      status: result.status,
-      alreadyCompleted: result.alreadyCompleted || false,
-      error: result.message,
-      message: result.message
-    });
-    return;
-  }
-  res.json({
-    success: true,
-    status: "VALIDATED",
-    missionId: result.missionId,
-    completionPointsAwarded: result.completionPointsAwarded,
-    speedBonusAwarded: result.speedBonusAwarded,
-    unlockPointsAwarded: result.unlockPointsAwarded,
-    pointsAwarded: result.pointsAwarded,
-    nextMissionUnlocked: result.nextMissionUnlocked,
-    message: result.message
-  });
-});
-app.patch("/api/missions/:id/toggle", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    const row = db.prepare("SELECT id, active, sequence_order FROM missions WHERE id = ?").get(id);
-    if (!row) {
-      db.exec("ROLLBACK;");
-      res.status(404).json({ error: "Miss\xE3o n\xE3o encontrada" });
-      return;
-    }
-    const isOfficial = row.sequence_order !== null && row.sequence_order !== void 0;
-    const isStarted = hasOfficialCircuitStartedInDb(db);
-    if (isStarted && isOfficial) {
-      db.exec("ROLLBACK;");
-      res.status(409).json({
-        error: "O circuito oficial j\xE1 foi iniciado por participantes. N\xE3o \xE9 permitido ativar ou desativar miss\xF5es oficiais.",
-        code: "CIRCUIT_LOCKED"
-      });
-      return;
-    }
-    const newActive = row.active === 1 ? 0 : 1;
-    const newSeqOrder = newActive === 0 && isOfficial ? null : row.sequence_order;
-    db.prepare("UPDATE missions SET active = ?, sequence_order = ? WHERE id = ?").run(
-      newActive,
-      newSeqOrder,
-      id
-    );
-    const hasOfficial = db.prepare(
-      "SELECT COUNT(*) as count FROM missions WHERE active = 1 AND sequence_order IS NOT NULL"
-    ).get();
-    if (hasOfficial.count > 0) {
-      compactCircuitSequencesInDb(db);
-      recalculateCircuitMissionPointsInDb(db);
-    }
-    db.exec("COMMIT;");
-    const rows = db.prepare(
-      "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-    ).all();
-    res.json(rows.map(mapMissionRow));
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
-});
-app.delete("/api/missions/:id", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    const row = db.prepare("SELECT id, active, sequence_order FROM missions WHERE id = ?").get(id);
-    if (!row) {
-      db.exec("ROLLBACK;");
-      res.status(404).json({ error: "Miss\xE3o n\xE3o encontrada" });
-      return;
-    }
-    const isOfficial = row.sequence_order !== null && row.sequence_order !== void 0;
-    const isStarted = hasOfficialCircuitStartedInDb(db);
-    if (isStarted && isOfficial) {
-      db.exec("ROLLBACK;");
-      res.status(409).json({
-        error: "O circuito oficial j\xE1 foi iniciado por participantes. A exclus\xE3o de miss\xF5es oficiais est\xE1 bloqueada.",
-        code: "CIRCUIT_LOCKED"
-      });
-      return;
-    }
-    db.prepare("DELETE FROM missions WHERE id = ?").run(id);
-    if (isOfficial) {
-      compactCircuitSequencesInDb(db);
-      const hasOfficial = db.prepare(
-        "SELECT COUNT(*) as count FROM missions WHERE active = 1 AND sequence_order IS NOT NULL"
-      ).get();
-      if (hasOfficial.count > 0) {
-        recalculateCircuitMissionPointsInDb(db);
-      }
-    }
-    db.exec("COMMIT;");
-    const rows = db.prepare(
-      "SELECT * FROM missions ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-    ).all();
-    res.json(rows.map(mapMissionRow));
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
-});
 function submitEvidenceUploadInDb(targetDb, params) {
   const storageDir = params.storageDir || EVIDENCE_STORAGE_DIR;
   const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? AND active = 1 LIMIT 1").get(params.missionId);
@@ -6399,113 +17939,6 @@ function submitEvidenceUploadInDb(targetDb, params) {
     validation: mapValidationRow(created)
   };
 }
-var evidenceRawBodyMiddleware = express.raw({
-  type: "application/octet-stream",
-  limit: "26mb"
-});
-app.post(
-  "/api/evidences/upload",
-  evidenceUploadRateLimiter,
-  (req, res, next) => {
-    evidenceRawBodyMiddleware(req, res, (err) => {
-      if (err) {
-        if (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413) {
-          res.status(413).json({
-            error: "O arquivo excede o limite m\xE1ximo permitido de 5 MB.",
-            code: "FILE_TOO_LARGE"
-          });
-          return;
-        }
-        res.status(400).json({
-          error: "Falha ao processar o arquivo enviado.",
-          code: "INVALID_UPLOAD_PAYLOAD"
-        });
-        return;
-      }
-      next();
-    });
-  },
-  (req, res) => {
-    const session = resolveSessionFromRequest(req);
-    if (!session) {
-      res.status(401).json({
-        error: "N\xE3o autenticado. Fa\xE7a login para enviar evid\xEAncias.",
-        code: "AUTH_REQUIRED"
-      });
-      return;
-    }
-    if (session.role !== "PARTICIPANT") {
-      res.status(403).json({
-        error: "Apenas participantes autenticados podem enviar evid\xEAncias de miss\xF5es.",
-        code: "PARTICIPANT_ROLE_REQUIRED"
-      });
-      return;
-    }
-    const participantRow = db.prepare("SELECT * FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(session.userId);
-    if (!participantRow) {
-      res.status(401).json({
-        error: "Sess\xE3o de participante inv\xE1lida ou expirada.",
-        code: "AUTH_REQUIRED"
-      });
-      return;
-    }
-    const currentParticipant = mapParticipantRow(participantRow);
-    const eligibility = assertParticipantEligibleForCompetition(db, currentParticipant.id);
-    if (!eligibility.ok) {
-      res.status(eligibility.httpStatus).json({
-        error: eligibility.error,
-        code: eligibility.code
-      });
-      return;
-    }
-    const headerParticipantId = String(req.headers["x-participant-id"] || "").trim();
-    if (headerParticipantId && headerParticipantId !== currentParticipant.id) {
-      res.status(403).json({
-        error: "Opera\xE7\xE3o negada: n\xE3o \xE9 permitido enviar evid\xEAncias em nome de outro participante.",
-        code: "FORBIDDEN_PARTICIPANT_MISMATCH"
-      });
-      return;
-    }
-    const missionId = String(req.headers["x-mission-id"] || "").trim();
-    const rawFileNameHeader = String(req.headers["x-file-name"] || "evidencia");
-    let decodedFileName = rawFileNameHeader;
-    try {
-      decodedFileName = decodeURIComponent(rawFileNameHeader);
-    } catch {
-      decodedFileName = rawFileNameHeader;
-    }
-    const declaredMimeType = String(req.headers["x-file-mime"] || "").trim();
-    const rawDescHeader = String(req.headers["x-evidence-description"] || "");
-    let decodedDesc = rawDescHeader;
-    try {
-      decodedDesc = decodeURIComponent(rawDescHeader);
-    } catch {
-      decodedDesc = rawDescHeader;
-    }
-    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    const result = submitEvidenceUploadInDb(db, {
-      participantId: currentParticipant.id,
-      participantName: currentParticipant.name,
-      missionId,
-      buffer,
-      originalName: decodedFileName,
-      declaredMimeType,
-      description: decodedDesc
-    });
-    if (!result.ok) {
-      res.status(result.httpStatus).json({
-        error: result.error,
-        code: result.code
-      });
-      return;
-    }
-    res.status(201).json({
-      ok: true,
-      validation: result.validation,
-      message: "Evid\xEAncia registrada com sucesso. Pontua\xE7\xE3o contabilizada e pr\xF3xima miss\xE3o liberada (evid\xEAncia sujeita \xE0 confer\xEAncia final)."
-    });
-  }
-);
 function submitEvidenceBatchInDb(targetDb, params) {
   const storageDir = params.storageDir || EVIDENCE_STORAGE_DIR;
   const missionRow = targetDb.prepare("SELECT * FROM missions WHERE id = ? AND active = 1 LIMIT 1").get(params.missionId);
@@ -6905,1418 +18338,14 @@ function submitEvidenceBatchInDb(targetDb, params) {
     validation: mapValidationRow(created, filesMap.get(newId))
   };
 }
-var evidenceBatchMultipartMiddleware = express.raw({
-  type: "multipart/form-data",
-  limit: "20mb"
-});
-app.post(
-  "/api/evidences/upload-batch",
-  evidenceUploadRateLimiter,
-  (req, res, next) => {
-    evidenceBatchMultipartMiddleware(req, res, (err) => {
-      if (err) {
-        if (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413) {
-          res.status(413).json({
-            error: "O conjunto de arquivos excede o limite m\xE1ximo permitido (5 MB por imagem).",
-            code: "FILE_TOO_LARGE"
-          });
-          return;
-        }
-        res.status(400).json({
-          error: "Falha ao processar os arquivos enviados.",
-          code: "INVALID_UPLOAD_PAYLOAD"
-        });
-        return;
-      }
-      next();
-    });
-  },
-  async (req, res) => {
-    const session = resolveSessionFromRequest(req);
-    if (!session) {
-      res.status(401).json({
-        error: "N\xE3o autenticado. Fa\xE7a login para enviar evid\xEAncias.",
-        code: "AUTH_REQUIRED"
-      });
-      return;
-    }
-    if (session.role !== "PARTICIPANT") {
-      res.status(403).json({
-        error: "Apenas participantes autenticados podem enviar evid\xEAncias de miss\xF5es.",
-        code: "PARTICIPANT_ROLE_REQUIRED"
-      });
-      return;
-    }
-    const participantRow = db.prepare("SELECT * FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(session.userId);
-    if (!participantRow) {
-      res.status(401).json({
-        error: "Sess\xE3o de participante inv\xE1lida ou expirada.",
-        code: "AUTH_REQUIRED"
-      });
-      return;
-    }
-    const currentParticipant = mapParticipantRow(participantRow);
-    const eligibility = assertParticipantEligibleForCompetition(db, currentParticipant.id);
-    if (!eligibility.ok) {
-      res.status(eligibility.httpStatus).json({
-        error: eligibility.error,
-        code: eligibility.code
-      });
-      return;
-    }
-    const headerParticipantId = String(req.headers["x-participant-id"] || "").trim();
-    if (headerParticipantId && headerParticipantId !== currentParticipant.id) {
-      res.status(403).json({
-        error: "Opera\xE7\xE3o negada: n\xE3o \xE9 permitido enviar evid\xEAncias em nome de outro participante.",
-        code: "FORBIDDEN_PARTICIPANT_MISMATCH"
-      });
-      return;
-    }
-    const contentType = String(req.headers["content-type"] || "");
-    if (!contentType.toLowerCase().includes("multipart/form-data") || !Buffer.isBuffer(req.body)) {
-      res.status(400).json({
-        error: "Envio inv\xE1lido: utilize multipart/form-data com as 3 imagens.",
-        code: "INVALID_MULTIPART_PAYLOAD"
-      });
-      return;
-    }
-    let formData;
-    try {
-      const parseReq = new Request("http://localhost/api/evidences/upload-batch", {
-        method: "POST",
-        headers: { "content-type": contentType },
-        body: new Uint8Array(req.body)
-      });
-      formData = await parseReq.formData();
-    } catch {
-      res.status(400).json({
-        error: "N\xE3o foi poss\xEDvel ler os arquivos do formul\xE1rio multipart.",
-        code: "INVALID_MULTIPART_PAYLOAD"
-      });
-      return;
-    }
-    const missionId = String(
-      formData.get("missionId") || req.headers["x-mission-id"] || ""
-    ).trim();
-    const description = String(formData.get("description") || "").trim();
-    const rawEntries = [
-      ...formData.getAll("files"),
-      ...formData.getAll("files[]"),
-      ...formData.getAll("file")
-    ];
-    const parsedFiles = [];
-    for (const entry of rawEntries) {
-      if (entry && typeof entry !== "string" && typeof entry.arrayBuffer === "function") {
-        const fileObj = entry;
-        const arrBuf = await fileObj.arrayBuffer();
-        parsedFiles.push({
-          buffer: Buffer.from(arrBuf),
-          originalName: fileObj.name || `imagem-${parsedFiles.length + 1}.jpg`,
-          declaredMimeType: fileObj.type || "application/octet-stream"
-        });
-      }
-    }
-    const result = submitEvidenceBatchInDb(db, {
-      participantId: currentParticipant.id,
-      participantName: currentParticipant.name,
-      missionId,
-      files: parsedFiles,
-      description
-    });
-    if (!result.ok) {
-      res.status(result.httpStatus).json({
-        error: result.error,
-        code: result.code
-      });
-      return;
-    }
-    res.status(201).json({
-      ok: true,
-      validation: result.validation,
-      message: "As 3 evid\xEAncias foram registradas com sucesso em uma \xFAnica conclus\xE3o. Pontua\xE7\xE3o contabilizada e miss\xE3o conclu\xEDda (sujeita \xE0 confer\xEAncia final)."
-    });
-  }
-);
-app.get("/api/evidences/me", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({
-      error: "N\xE3o autenticado. Fa\xE7a login para consultar suas evid\xEAncias.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  const rows = db.prepare("SELECT * FROM mission_completions WHERE participant_id = ? ORDER BY rowid DESC").all(session.userId);
-  const filesMap = getEvidenceFilesForCompletions(rows.map((r) => String(r.id)));
-  res.json(rows.map((r) => mapValidationRow(r, filesMap.get(String(r.id)))));
-});
-app.get("/api/evidences/:id/file", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({
-      error: "N\xE3o autenticado. Fa\xE7a login para acessar evid\xEAncias.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  const { id } = req.params;
-  const row = db.prepare("SELECT * FROM mission_completions WHERE id = ? LIMIT 1").get(id);
-  if (!row || !row.evidence_stored_name) {
-    res.status(404).json({
-      error: "Arquivo de evid\xEAncia n\xE3o encontrado.",
-      code: "EVIDENCE_FILE_NOT_FOUND"
-    });
-    return;
-  }
-  const isOwner = String(row.participant_id) === session.userId;
-  const isAdminUser = session.role === "ADMIN";
-  if (!isOwner && !isAdminUser) {
-    res.status(403).json({
-      error: "Acesso negado: voc\xEA s\xF3 pode consultar suas pr\xF3prias evid\xEAncias.",
-      code: "FORBIDDEN_EVIDENCE_ACCESS"
-    });
-    return;
-  }
-  try {
-    const filePath = resolveSafeEvidenceFilePath(String(row.evidence_stored_name));
-    if (!fs4.existsSync(filePath)) {
-      res.status(404).json({
-        error: "Arquivo f\xEDsico de evid\xEAncia n\xE3o encontrado no servidor.",
-        code: "EVIDENCE_FILE_MISSING"
-      });
-      return;
-    }
-    const mimeType = String(row.evidence_mime_type || "application/octet-stream");
-    const rawDisplayName = String(row.evidence_file_name || "evidencia").replace(/[\r\n\x00-\x1f\x7f]+/g, "_").trim() || "evidencia";
-    const asciiFallback = rawDisplayName.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\x20-\x7e]/g, "_").replace(/["\\;]/g, "_").trim() || "evidencia";
-    const encodedUtf8 = encodeURIComponent(rawDisplayName).replace(
-      /['()*]/g,
-      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
-    );
-    const isPdf = mimeType === "application/pdf";
-    res.setHeader("Content-Type", mimeType);
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Cache-Control", "private, no-store");
-    res.setHeader(
-      "Content-Disposition",
-      `${isPdf ? "attachment" : "inline"}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
-    );
-    res.sendFile(filePath);
-  } catch {
-    res.status(400).json({
-      error: "Refer\xEAncia de arquivo inv\xE1lida.",
-      code: "INVALID_EVIDENCE_REFERENCE"
-    });
-  }
-});
-app.get("/api/evidences/:id/files/:fileId", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({
-      error: "N\xE3o autenticado. Fa\xE7a login para acessar evid\xEAncias.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  const { id, fileId } = req.params;
-  const row = db.prepare(
-    `SELECT mcf.id, mcf.completion_id, mcf.file_name, mcf.stored_name, mcf.mime_type,
-              mc.participant_id
-       FROM mission_completion_files mcf
-       INNER JOIN mission_completions mc ON mc.id = mcf.completion_id
-       WHERE mcf.completion_id = ? AND mcf.id = ?
-       LIMIT 1`
-  ).get(id, fileId);
-  if (!row || !row.stored_name) {
-    res.status(404).json({
-      error: "Arquivo de evid\xEAncia n\xE3o encontrado.",
-      code: "EVIDENCE_FILE_NOT_FOUND"
-    });
-    return;
-  }
-  const isOwner = String(row.participant_id) === session.userId;
-  const isAdminUser = session.role === "ADMIN";
-  if (!isOwner && !isAdminUser) {
-    res.status(403).json({
-      error: "Acesso negado: voc\xEA s\xF3 pode consultar suas pr\xF3prias evid\xEAncias.",
-      code: "FORBIDDEN_EVIDENCE_ACCESS"
-    });
-    return;
-  }
-  try {
-    const filePath = resolveSafeEvidenceFilePath(String(row.stored_name));
-    if (!fs4.existsSync(filePath)) {
-      res.status(404).json({
-        error: "Arquivo f\xEDsico de evid\xEAncia n\xE3o encontrado no servidor.",
-        code: "EVIDENCE_FILE_MISSING"
-      });
-      return;
-    }
-    const mimeType = String(row.mime_type || "application/octet-stream");
-    const rawDisplayName = String(row.file_name || "evidencia").replace(/[\r\n\x00-\x1f\x7f]+/g, "_").trim() || "evidencia";
-    const asciiFallback = rawDisplayName.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\x20-\x7e]/g, "_").replace(/["\\;]/g, "_").trim() || "evidencia";
-    const encodedUtf8 = encodeURIComponent(rawDisplayName).replace(
-      /['()*]/g,
-      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
-    );
-    const isPdf = mimeType === "application/pdf";
-    res.setHeader("Content-Type", mimeType);
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Cache-Control", "private, no-store");
-    res.setHeader(
-      "Content-Disposition",
-      `${isPdf ? "attachment" : "inline"}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
-    );
-    res.sendFile(filePath);
-  } catch {
-    res.status(400).json({
-      error: "Refer\xEAncia de arquivo inv\xE1lida.",
-      code: "INVALID_EVIDENCE_REFERENCE"
-    });
-  }
-});
-function getEnrichedAdminValidations() {
-  const rows = db.prepare(`
-      SELECT mc.*,
-             m.track_id AS track_id,
-             p.image_publicity_consent AS participant_image_consent,
-             p.image_publicity_consent_version AS participant_image_consent_version,
-             CASE
-               WHEN mc.evidence_sha256 IS NOT NULL THEN (
-                 SELECT COUNT(DISTINCT mc2.participant_id)
-                 FROM mission_completions mc2
-                 WHERE mc2.evidence_sha256 = mc.evidence_sha256
-                   AND mc2.mission_id = mc.mission_id
-                   AND mc2.status IN ('Pendente', 'Aprovada')
-               )
-               ELSE 0
-             END AS shared_evidence_count
-      FROM mission_completions mc
-      LEFT JOIN participants p ON p.id = mc.participant_id
-      LEFT JOIN missions m ON m.id = mc.mission_id
-      ORDER BY mc.rowid DESC
-    `).all();
-  const filesMap = getEvidenceFilesForCompletions(rows.map((r) => String(r.id)));
-  return rows.map((r) => ({
-    ...mapValidationRow(r, filesMap.get(String(r.id))),
-    sharedEvidenceCount: Number(r.shared_evidence_count || 0),
-    participantImageConsent: Boolean(r.participant_image_consent),
-    participantImageConsentVersion: r.participant_image_consent_version ? String(r.participant_image_consent_version) : null
-  }));
-}
-app.get("/api/validations", requireAdmin, (_req, res) => {
-  res.json(getEnrichedAdminValidations());
-});
-app.post("/api/validations", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({
-      error: "N\xE3o autenticado. Fa\xE7a login para enviar valida\xE7\xF5es.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  if (session.role !== "PARTICIPANT") {
-    res.status(403).json({
-      error: "Apenas participantes autenticados podem enviar submiss\xF5es de valida\xE7\xE3o.",
-      code: "PARTICIPANT_ROLE_REQUIRED"
-    });
-    return;
-  }
-  const participantRow = db.prepare("SELECT * FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(session.userId);
-  if (!participantRow) {
-    res.status(401).json({
-      error: "Sess\xE3o de participante inv\xE1lida.",
-      code: "AUTH_REQUIRED"
-    });
-    return;
-  }
-  const currentParticipant = mapParticipantRow(participantRow);
-  const eligibility = assertParticipantEligibleForCompetition(db, currentParticipant.id);
-  if (!eligibility.ok) {
-    res.status(eligibility.httpStatus).json({
-      error: eligibility.error,
-      code: eligibility.code
-    });
-    return;
-  }
-  const p = req.body || {};
-  if (p.participantId !== void 0 && p.participantId !== null && String(p.participantId).trim() !== "" && String(p.participantId) !== currentParticipant.id) {
-    res.status(403).json({
-      error: "Opera\xE7\xE3o negada: n\xE3o \xE9 permitido enviar valida\xE7\xF5es em nome de outro participante.",
-      code: "FORBIDDEN_PARTICIPANT_MISMATCH"
-    });
-    return;
-  }
-  const targetParticipantId = currentParticipant.id;
-  const missionId = String(p.missionId || "").trim();
-  ensureParticipantFirstMissionUnlockedInDb(targetParticipantId);
-  const missionRow = db.prepare("SELECT * FROM missions WHERE id = ? AND active = 1 LIMIT 1").get(missionId);
-  if (!missionRow) {
-    res.status(404).json({ error: "Miss\xE3o n\xE3o encontrada ou inativa." });
-    return;
-  }
-  const valAvailCheck = isMissionBeforeAvailableFrom(missionRow.available_from);
-  if (valAvailCheck.blocked) {
-    res.status(403).json({
-      error: `Esta miss\xE3o ainda n\xE3o foi liberada. Aguarde a data e hor\xE1rio autorizados (${valAvailCheck.availableFromIso}).`,
-      code: "MISSION_NOT_AVAILABLE_YET",
-      availableFrom: valAvailCheck.availableFromIso
-    });
-    return;
-  }
-  const evType = String(missionRow.evidence_type || "").toLowerCase();
-  if (Boolean(missionRow.requires_evidence) && evType !== "text") {
-    res.status(400).json({
-      error: `A miss\xE3o "${missionRow.title}" exige o envio de arquivo de evid\xEAncia pela rota oficial de upload.`,
-      status: "EVIDENCE_REQUIRED",
-      code: "EVIDENCE_REQUIRED"
-    });
-    return;
-  }
-  const rawTextEvidence = String(p.evidenceDescription || "").trim();
-  if (evType === "text" && rawTextEvidence.length < 5) {
-    res.status(400).json({
-      error: "Escreva uma resposta em texto v\xE1lida (m\xEDnimo de 5 caracteres) para concluir esta miss\xE3o.",
-      code: "TEXT_EVIDENCE_REQUIRED"
-    });
-    return;
-  }
-  const isOfficial = missionRow.sequence_order !== null && missionRow.sequence_order !== void 0;
-  const missionTrackKey = missionRow.track_id ? String(missionRow.track_id) : "default";
-  let completionPoints = 0;
-  if (isOfficial) {
-    const rawComp = missionRow.completion_points;
-    if (rawComp === null || rawComp === void 0 || !Number.isInteger(Number(rawComp)) || Number(rawComp) <= 0) {
-      res.status(500).json({
-        error: `A miss\xE3o oficial "${missionRow.title}" n\xE3o possui completion_points din\xE2mico v\xE1lido no banco.`,
-        code: "INVALID_CIRCUIT_SCORING"
-      });
-      return;
-    }
-    completionPoints = Number(rawComp);
-  } else {
-    completionPoints = Number(missionRow.points || 0);
-  }
-  const newId = `val-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const nowMs = Date.now();
-  const nowStr = new Date(nowMs).toLocaleString("pt-BR", {
-    timeZone: "America/Sao_Paulo",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit"
-  });
-  const evidenceDescription = rawTextEvidence || "Registro enviado para valida\xE7\xE3o";
-  const evidenceCode = String(p.evidenceCode || `EV-${Date.now().toString().slice(-6)}`).trim();
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    if (isOfficial && Number(missionRow.sequence_order) > 1) {
-      const seqOrder = Number(missionRow.sequence_order);
-      const prevMission = db.prepare(
-        "SELECT id, title FROM missions WHERE COALESCE(track_id, 'default') = ? AND sequence_order = ? AND active = 1 LIMIT 1"
-      ).get(missionTrackKey, seqOrder - 1);
-      if (prevMission) {
-        const prevCompleteTx = findActiveTransactionByEventKeys(targetParticipantId, [
-          `COMPLETE:${targetParticipantId}:${prevMission.id}`,
-          `COMPLETE:${targetParticipantId}:${prevMission.id}:POST_SIM_REV`
-        ]);
-        const prevPm = db.prepare(
-          "SELECT status FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
-        ).get(targetParticipantId, prevMission.id);
-        if (!prevCompleteTx && (!prevPm || prevPm.status !== "Conclu\xEDda")) {
-          db.exec("ROLLBACK;");
-          res.status(403).json({
-            error: `Bloqueio sequencial: conclua e aguarde a aprova\xE7\xE3o da Miss\xE3o 0${seqOrder - 1} antes de enviar evid\xEAncias desta miss\xE3o.`,
-            code: "MISSION_LOCKED"
-          });
-          return;
-        }
-      }
-    }
-    const existingCompleteTx = findActiveTransactionByEventKeys(targetParticipantId, [
-      `COMPLETE:${targetParticipantId}:${missionId}`,
-      `COMPLETE:${targetParticipantId}:${missionId}:POST_SIM_REV`
-    ]);
-    const existingPm = db.prepare(
-      "SELECT status, started_at_ms, target_end_at_ms FROM participant_missions WHERE participant_id = ? AND mission_id = ? LIMIT 1"
-    ).get(targetParticipantId, missionId);
-    const existingSubmission = db.prepare(
-      "SELECT id, status FROM mission_completions WHERE participant_id = ? AND mission_id = ? AND status IN ('Pendente', 'Aprovada') LIMIT 1"
-    ).get(targetParticipantId, missionId);
-    if (existingCompleteTx || existingPm && existingPm.status === "Conclu\xEDda" || existingSubmission) {
-      db.exec("ROLLBACK;");
-      res.status(409).json({
-        error: existingSubmission?.status === "Pendente" ? "Voc\xEA j\xE1 possui uma valida\xE7\xE3o pendente para esta miss\xE3o." : "Esta miss\xE3o j\xE1 foi conclu\xEDda e validada anteriormente.",
-        code: "EVIDENCE_ALREADY_SUBMITTED"
-      });
-      return;
-    }
-    db.prepare(`
-      INSERT INTO mission_completions (
-        id, participant_id, participant_name, mission_id, mission_title,
-        startup_id, startup_name, submitted_at, evidence_description,
-        evidence_code, points_awarded, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendente')
-    `).run(
-      newId,
-      targetParticipantId,
-      currentParticipant.name,
-      String(missionRow.id),
-      String(missionRow.title),
-      String(missionRow.startup_id),
-      String(missionRow.startup_name),
-      nowStr,
-      evidenceDescription,
-      evidenceCode,
-      completionPoints
-    );
-    if (isOfficial) {
-      const frozenElapsed = existingPm?.started_at_ms ? Math.max(0, Math.round((nowMs - Number(existingPm.started_at_ms)) / 1e3)) : 0;
-      db.prepare(
-        `UPDATE participant_missions
-         SET status = 'Em andamento',
-             submitted_at_ms = ?,
-             elapsed_seconds = ?
-         WHERE participant_id = ? AND mission_id = ?`
-      ).run(nowMs, frozenElapsed, targetParticipantId, String(missionRow.id));
-      const seqResult = completeSequentialMissionInSql({
-        participantId: targetParticipantId,
-        missionId: String(missionRow.id),
-        sourceType: "Miss\xE3o",
-        useExistingTransaction: true,
-        targetDb: db,
-        sourceCompletionId: newId
-      });
-      if (!seqResult.ok) {
-        db.exec("ROLLBACK;");
-        res.status(seqResult.httpStatus).json({
-          error: seqResult.message,
-          code: seqResult.status
-        });
-        return;
-      }
-      db.prepare("UPDATE mission_completions SET points_awarded = ? WHERE id = ?").run(
-        seqResult.missionPointsAwarded,
-        newId
-      );
-    } else {
-      const extraRes = completeExtraMissionInExistingTx({
-        targetDb: db,
-        participantId: targetParticipantId,
-        missionRow,
-        sourceCompletionId: newId,
-        nowMs
-      });
-      if (!extraRes.ok) {
-        db.exec("ROLLBACK;");
-        res.status(extraRes.httpStatus).json({ error: extraRes.error });
-        return;
-      }
-      db.prepare("UPDATE mission_completions SET points_awarded = ? WHERE id = ?").run(
-        extraRes.pointsAwarded,
-        newId
-      );
-    }
-    db.exec("COMMIT;");
-  } catch (err) {
-    try {
-      db.exec("ROLLBACK;");
-    } catch {
-    }
-    if (String(err?.message || "").includes("UNIQUE constraint failed")) {
-      res.status(409).json({
-        error: "Voc\xEA j\xE1 possui uma valida\xE7\xE3o ativa ou aprovada para esta miss\xE3o.",
-        code: "EVIDENCE_ALREADY_SUBMITTED"
-      });
-      return;
-    }
-    throw err;
-  }
-  recalculateRankingsInDb();
-  revalidateActiveHomologationsInDb(db, "Novo envio de evid\xEAncia em texto com pontua\xE7\xE3o contabilizada");
-  const created = db.prepare("SELECT * FROM mission_completions WHERE id = ?").get(newId);
-  res.status(201).json(mapValidationRow(created));
-});
-app.patch("/api/validations/:id/review", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const { decision, rejectionReason } = req.body || {};
-  const normalizedRejectionReason = typeof rejectionReason === "string" && rejectionReason.trim().length > 0 ? rejectionReason.trim().slice(0, 500) : null;
-  if (decision !== "Aprovada" && decision !== "Rejeitada") {
-    res.status(400).json({
-      error: 'Decis\xE3o inv\xE1lida. Utilize "Aprovada" ou "Rejeitada".',
-      code: "INVALID_DECISION"
-    });
-    return;
-  }
-  if (decision === "Rejeitada" && !normalizedRejectionReason) {
-    res.status(400).json({
-      error: "Justificativa administrativa obrigat\xF3ria para rejeitar e estornar uma evid\xEAncia.",
-      code: "REJECTION_REASON_REQUIRED"
-    });
-    return;
-  }
-  const adminReviewer = req.authSession?.email || req.authSession?.userId || "admin";
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const nowBrStr = new Date(nowMs).toLocaleString("pt-BR", {
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit"
-  });
-  const row = db.prepare("SELECT * FROM mission_completions WHERE id = ?").get(id);
-  if (!row) {
-    res.status(404).json({ error: "Item de valida\xE7\xE3o n\xE3o encontrado" });
-    return;
-  }
-  const item = mapValidationRow(row);
-  if (decision === "Aprovada") {
-    if (item.status === "Aprovada") {
-      res.status(409).json({
-        error: "Esta evid\xEAncia j\xE1 foi conferida e aprovada anteriormente.",
-        code: "VALIDATION_ALREADY_APPROVED"
-      });
-      return;
-    }
-    if (item.status === "Rejeitada") {
-      res.status(409).json({
-        error: "Esta evid\xEAncia j\xE1 foi rejeitada e estornada e n\xE3o pode ser aprovada.",
-        code: "VALIDATION_ALREADY_REJECTED"
-      });
-      return;
-    }
-    const claimResult = db.prepare(
-      `UPDATE mission_completions
-         SET status = 'Aprovada',
-             reviewed_by = ?,
-             reviewed_at = ?
-         WHERE id = ? AND status = 'Pendente'`
-    ).run(adminReviewer, nowIso, id);
-    if (Number(claimResult.changes) === 0) {
-      res.status(409).json({
-        error: "Este item de confer\xEAncia j\xE1 foi revisado anteriormente.",
-        code: "VALIDATION_ALREADY_REVIEWED"
-      });
-      return;
-    }
-    revalidateActiveHomologationsInDb(db, `Confer\xEAncia administrativa aprovada (${item.missionTitle})`);
-    res.json(getEnrichedAdminValidations());
-    return;
-  }
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    const lockedRow = db.prepare("SELECT * FROM mission_completions WHERE id = ? LIMIT 1").get(id);
-    if (!lockedRow) {
-      db.exec("ROLLBACK;");
-      res.status(404).json({ error: "Item de valida\xE7\xE3o n\xE3o encontrado." });
-      return;
-    }
-    if (String(lockedRow.status) === "Rejeitada" || lockedRow.reversed_at) {
-      db.exec("ROLLBACK;");
-      res.status(409).json({
-        error: "Esta evid\xEAncia j\xE1 foi rejeitada e estornada anteriormente.",
-        code: "VALIDATION_ALREADY_REJECTED"
-      });
-      return;
-    }
-    const participantRow = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(item.participantId);
-    if (!participantRow) {
-      db.exec("ROLLBACK;");
-      res.status(404).json({ error: "Participante associado n\xE3o encontrado." });
-      return;
-    }
-    const missionRow = db.prepare("SELECT id, title, sequence_order FROM missions WHERE id = ? LIMIT 1").get(item.missionId);
-    let targetTxs = db.prepare(
-      `SELECT id, source_type, source_title, points_delta, event_key, mission_id
-         FROM points_transactions
-         WHERE participant_id = ?
-           AND source_completion_id = ?
-           AND points_delta > 0
-           AND source_type IN ('Miss\xE3o', 'QR Code')
-         ORDER BY rowid ASC`
-    ).all(item.participantId, id);
-    if (targetTxs.length === 0) {
-      const isSeqOne = missionRow?.sequence_order === 1;
-      const legacyCandidates = db.prepare(
-        `SELECT id, source_type, source_title, points_delta, event_key, mission_id
-           FROM points_transactions
-           WHERE participant_id = ?
-             AND mission_id = ?
-             AND points_delta > 0
-             AND source_type IN ('Miss\xE3o', 'QR Code')
-           ORDER BY rowid ASC`
-      ).all(item.participantId, item.missionId);
-      targetTxs = legacyCandidates.filter((tx) => {
-        const key = String(tx.event_key || "");
-        if (key.startsWith("COMPLETE:") || key.startsWith("SPEED_BONUS:")) return true;
-        if (isSeqOne && (key.startsWith("UNLOCK:") || key.startsWith("UNLOCK_VALIDATED:"))) {
-          return true;
-        }
-        return false;
-      });
-    }
-    let runningBalance = Math.max(0, Number(participantRow.points || 0));
-    let totalEffectiveReversed = 0;
-    let reversedCompletionCount = 0;
-    for (const origTx of targetTxs) {
-      const reversalEventKey = `REVERSAL_EVIDENCE:${id}:${origTx.id}`;
-      const alreadyReversed = db.prepare("SELECT id FROM points_transactions WHERE event_key = ? LIMIT 1").get(reversalEventKey);
-      if (alreadyReversed) continue;
-      const origPoints = Math.max(0, Math.trunc(Number(origTx.points_delta || 0)));
-      if (origPoints <= 0) continue;
-      const effectiveDelta = Math.max(-origPoints, -runningBalance);
-      const previousBalance = runningBalance;
-      const newBalance = previousBalance + effectiveDelta;
-      runningBalance = newBalance;
-      if (effectiveDelta < 0) {
-        totalEffectiveReversed += Math.abs(effectiveDelta);
-      }
-      if (String(origTx.event_key || "").startsWith("COMPLETE:")) {
-        reversedCompletionCount = 1;
-      }
-      const revTxId = `tx-rev-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
-      db.prepare(
-        `INSERT INTO points_transactions (
-           id, participant_id, participant_name, source_type, source_title,
-           points_delta, previous_balance, new_balance, created_at, created_at_ms,
-           event_key, mission_id, source_completion_id
-         ) VALUES (?, ?, ?, 'Ajuste Administrativo', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        revTxId,
-        item.participantId,
-        String(participantRow.name),
-        `Estorno de evid\xEAncia irregular (${item.missionTitle}): ${normalizedRejectionReason}`,
-        effectiveDelta,
-        previousBalance,
-        newBalance,
-        nowBrStr,
-        nowMs,
-        reversalEventKey,
-        origTx.mission_id || item.missionId,
-        id
-      );
-    }
-    const updatedCompletedCount = Math.max(
-      0,
-      Number(participantRow.completed_missions_count || 0) - reversedCompletionCount
-    );
-    db.prepare(
-      `UPDATE participants
-       SET points = ?,
-           completed_missions_count = ?
-       WHERE id = ?`
-    ).run(runningBalance, updatedCompletedCount, item.participantId);
-    db.prepare(
-      `UPDATE mission_completions
-       SET status = 'Rejeitada',
-           rejection_reason = ?,
-           reviewed_by = ?,
-           reviewed_at = ?,
-           reversed_points = ?,
-           reversed_at = ?
-       WHERE id = ?`
-    ).run(
-      normalizedRejectionReason,
-      adminReviewer,
-      nowIso,
-      totalEffectiveReversed,
-      nowIso,
-      id
-    );
-    db.exec("COMMIT;");
-  } catch (err) {
-    try {
-      db.exec("ROLLBACK;");
-    } catch {
-    }
-    throw err;
-  }
-  recalculateRankingsInDb();
-  revalidateActiveHomologationsInDb(
-    db,
-    `Estorno administrativo de evid\xEAncia irregular (${item.missionTitle})`
-  );
-  res.json(getEnrichedAdminValidations());
-});
-app.get("/api/ranking/public", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  res.json(getPublicRankingFromDb(session?.userId));
-});
-app.get("/api/ranking/transactions", requireAdmin, (_req, res) => {
-  const rows = db.prepare("SELECT * FROM points_transactions ORDER BY rowid DESC").all();
-  res.json(rows.map(mapTransactionRow));
-});
-app.get("/api/ranking/reservation/:participantId", requireAdmin, (req, res) => {
-  const { participantId } = req.params;
-  const targetRow = db.prepare("SELECT id FROM participants WHERE id = ? LIMIT 1").get(participantId);
-  if (!targetRow) {
-    res.status(404).json({ error: "Participante n\xE3o encontrado." });
-    return;
-  }
-  ensureParticipantFirstMissionUnlockedInDb(participantId);
-  res.json(calculateParticipantReservedPoints(participantId));
-});
-app.post("/api/ranking/adjust", requireAdmin, (req, res) => {
-  const { participantId, pointsDelta, reason } = req.body;
-  const targetRow = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(participantId);
-  if (!targetRow) {
-    res.status(404).json({ error: "Participante n\xE3o encontrado." });
-    return;
-  }
-  const currentPoints = Number(targetRow.points || 0);
-  const numericDelta = Math.trunc(Number(pointsDelta) || 0);
-  if (numericDelta === 0) {
-    res.status(400).json({ error: "Informe um delta de pontua\xE7\xE3o diferente de zero." });
-    return;
-  }
-  if (numericDelta > 0) {
-    ensureParticipantFirstMissionUnlockedInDb(participantId);
-    const reservation = calculateParticipantReservedPoints(participantId);
-    if (currentPoints >= MAX_PARTICIPANT_POINTS) {
-      res.status(400).json({
-        error: `Limite global atingido: o participante j\xE1 possui ${MAX_PARTICIPANT_POINTS} pontos (pontua\xE7\xE3o m\xE1xima permitida).`,
-        code: "MAX_POINTS_LIMIT_REACHED",
-        currentPoints,
-        maxPoints: MAX_PARTICIPANT_POINTS,
-        reservation
-      });
-      return;
-    }
-    if (numericDelta > reservation.freeMargin) {
-      res.status(400).json({
-        error: `Ajuste administrativo positivo bloqueado: existem ${reservation.totalReservedPoints} pontos reservados para as miss\xF5es e b\xF4nus de velocidade planejados. Saldo livre dispon\xEDvel para ajustes: ${reservation.freeMargin} ponto(s) (m\xE1ximo permitido: +${reservation.freeMargin}).`,
-        code: "POINTS_RESERVED_FOR_MISSIONS",
-        currentPoints,
-        totalReservedPoints: reservation.totalReservedPoints,
-        freeMargin: reservation.freeMargin,
-        requestedDelta: numericDelta,
-        maxPoints: MAX_PARTICIPANT_POINTS,
-        reservation
-      });
-      return;
-    }
-  }
-  if (numericDelta < 0 && currentPoints <= 0) {
-    res.status(400).json({
-      error: "O participante j\xE1 possui 0 pontos. Ajustes negativos n\xE3o podem reduzir o saldo abaixo de zero.",
-      code: "MIN_POINTS_LIMIT_REACHED"
-    });
-    return;
-  }
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    creditPointsInSql({
-      participantId,
-      pointsDelta: numericDelta,
-      sourceType: "Ajuste Administrativo",
-      sourceTitle: reason || "Ajuste manual de auditoria"
-    });
-    db.exec("COMMIT;");
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
-  revalidateActiveHomologationsInDb(db, "Ajuste administrativo manual de pontua\xE7\xE3o");
-  res.json({
-    publicRanking: getPublicRankingFromDb(),
-    transactions: db.prepare("SELECT * FROM points_transactions ORDER BY rowid DESC").all().map(mapTransactionRow),
-    reservation: calculateParticipantReservedPoints(participantId)
-  });
-});
-var ALLOWED_ADMIN_USER_ROLES = /* @__PURE__ */ new Set(["PARTICIPANT", "STARTUP", "ADMIN"]);
-var ALLOWED_ADMIN_USER_STATUSES = /* @__PURE__ */ new Set(["Ativo", "Pendente", "Inativo", "Desclassificado"]);
-function normalizeAdminUserRole(raw) {
-  const upper = String(raw || "").trim().toUpperCase();
-  return ALLOWED_ADMIN_USER_ROLES.has(upper) ? upper : null;
-}
-function countOtherActiveAdmins(excludeUserId) {
-  const row = db.prepare(
-    "SELECT COUNT(*) AS cnt FROM participants WHERE UPPER(role) = 'ADMIN' AND status = 'Ativo' AND id != ?"
-  ).get(excludeUserId);
-  return Number(row?.cnt || 0);
-}
-app.get("/api/admin/users", requireAdmin, (req, res) => {
-  const roleFilter = req.query.role ? normalizeAdminUserRole(req.query.role) : null;
-  if (req.query.role && !roleFilter) {
-    res.status(400).json({ error: "Filtro de perfil inv\xE1lido.", code: "INVALID_ROLE_FILTER" });
-    return;
-  }
-  const rows = roleFilter ? db.prepare(
-    `SELECT * FROM participants WHERE UPPER(role) = ? ORDER BY LOWER(name) ASC`
-  ).all(roleFilter) : db.prepare(
-    `SELECT * FROM participants
-           ORDER BY CASE UPPER(role) WHEN 'ADMIN' THEN 1 WHEN 'STARTUP' THEN 2 ELSE 3 END, LOWER(name) ASC`
-  ).all();
-  res.json(rows.map(mapParticipantRow));
-});
-app.post("/api/admin/users", requireAdmin, (req, res) => {
-  const body = req.body || {};
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-  const nickname = typeof body.nickname === "string" && body.nickname.trim().length > 0 ? body.nickname.trim() : name.split(/\s+/)[0] || "Usu\xE1rio";
-  const role = normalizeAdminUserRole(body.role);
-  const status = typeof body.status === "string" && ALLOWED_ADMIN_USER_STATUSES.has(body.status) ? body.status : "Ativo";
-  const password = typeof body.password === "string" ? body.password : "";
-  const phone = typeof body.phone === "string" && body.phone.trim() ? body.phone.trim() : null;
-  let startupId = typeof body.startupId === "string" && body.startupId.trim().length > 0 ? body.startupId.trim() : null;
-  if (name.length < 2) {
-    res.status(400).json({ error: "Informe um nome v\xE1lido (m\xEDnimo 2 caracteres)." });
-    return;
-  }
-  if (!EMAIL_VALIDATION_REGEX.test(email)) {
-    res.status(400).json({ error: "Informe um e-mail v\xE1lido." });
-    return;
-  }
-  if (!role) {
-    res.status(400).json({ error: "Perfil inv\xE1lido. Use ADMIN, STARTUP ou PARTICIPANT." });
-    return;
-  }
-  if (password.length < MIN_PASSWORD_LENGTH) {
-    res.status(400).json({
-      error: `A senha inicial deve conter no m\xEDnimo ${MIN_PASSWORD_LENGTH} caracteres.`
-    });
-    return;
-  }
-  if (role === "STARTUP") {
-    if (!startupId) {
-      res.status(400).json({ error: "Selecione a startup vinculada para o perfil STARTUP." });
-      return;
-    }
-    const startupExists = db.prepare("SELECT id FROM startups WHERE id = ? LIMIT 1").get(startupId);
-    if (!startupExists) {
-      res.status(400).json({ error: "Startup selecionada n\xE3o encontrada." });
-      return;
-    }
-  } else {
-    startupId = null;
-  }
-  const emailTaken = db.prepare("SELECT id FROM participants WHERE LOWER(email) = ? LIMIT 1").get(email);
-  if (emailTaken) {
-    res.status(409).json({ error: "J\xE1 existe uma conta cadastrada com este e-mail." });
-    return;
-  }
-  const id = `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const avatar = computeInitialsFromName(name);
-  const passwordHash = hashPassword(password);
-  const registeredAt = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-  db.prepare(`
-    INSERT INTO participants (
-      id, name, nickname, email, phone, password_hash, role, startup_id, avatar,
-      points, ranking_position, completed_missions_count, visited_startups_json,
-      registered_at, status, show_nickname_in_public_ranking,
-      allow_activity_notifications, share_startup_interests, is_current_session
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 999, 0, '[]', ?, ?, 1, 1, 0, 0)
-  `).run(id, name, nickname, email, phone, passwordHash, role, startupId, avatar, registeredAt, status);
-  const created = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(id);
-  res.status(201).json(mapParticipantRow(created));
-});
-app.put("/api/admin/users/:id", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const existing = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(id);
-  if (!existing) {
-    res.status(404).json({ error: "Usu\xE1rio n\xE3o encontrado." });
-    return;
-  }
-  const body = req.body || {};
-  const currentRole = normalizeAdminUserRole(existing.role) || "PARTICIPANT";
-  const nextRole = body.role !== void 0 ? normalizeAdminUserRole(body.role) : currentRole;
-  if (!nextRole) {
-    res.status(400).json({ error: "Perfil inv\xE1lido. Use ADMIN, STARTUP ou PARTICIPANT." });
-    return;
-  }
-  const nextStatus = body.status !== void 0 ? ALLOWED_ADMIN_USER_STATUSES.has(body.status) ? body.status : null : String(existing.status || "Ativo");
-  if (!nextStatus) {
-    res.status(400).json({ error: "Status inv\xE1lido." });
-    return;
-  }
-  const isSelf = req.authSession?.userId === id;
-  if (isSelf && (nextRole !== "ADMIN" || nextStatus !== "Ativo")) {
-    res.status(400).json({
-      error: "Voc\xEA n\xE3o pode remover seu pr\xF3prio perfil de administrador nem desativar sua conta."
-    });
-    return;
-  }
-  if (currentRole === "ADMIN" && (nextRole !== "ADMIN" || nextStatus !== "Ativo")) {
-    if (countOtherActiveAdmins(id) === 0) {
-      res.status(400).json({
-        error: "N\xE3o \xE9 poss\xEDvel alterar ou desativar o \xFAnico administrador ativo do sistema."
-      });
-      return;
-    }
-  }
-  const nextName = body.name !== void 0 ? String(body.name).trim() : String(existing.name || "");
-  const nextNickname = body.nickname !== void 0 && String(body.nickname).trim().length > 0 ? String(body.nickname).trim() : String(existing.nickname || nextName.split(/\s+/)[0] || "Usu\xE1rio");
-  const nextEmail = body.email !== void 0 ? String(body.email).trim().toLowerCase() : String(existing.email || "").toLowerCase();
-  const nextPhone = body.phone !== void 0 ? body.phone && String(body.phone).trim() ? String(body.phone).trim() : null : existing.phone ? String(existing.phone) : null;
-  if (nextName.length < 2) {
-    res.status(400).json({ error: "Informe um nome v\xE1lido (m\xEDnimo 2 caracteres)." });
-    return;
-  }
-  if (!EMAIL_VALIDATION_REGEX.test(nextEmail)) {
-    res.status(400).json({ error: "Informe um e-mail v\xE1lido." });
-    return;
-  }
-  const duplicateEmail = db.prepare("SELECT id FROM participants WHERE LOWER(email) = ? AND id != ? LIMIT 1").get(nextEmail, id);
-  if (duplicateEmail) {
-    res.status(409).json({ error: "J\xE1 existe outro usu\xE1rio cadastrado com este e-mail." });
-    return;
-  }
-  let nextStartupId = body.startupId !== void 0 ? body.startupId && String(body.startupId).trim().length > 0 ? String(body.startupId).trim() : null : existing.startup_id ? String(existing.startup_id) : null;
-  if (nextRole === "STARTUP") {
-    if (!nextStartupId) {
-      res.status(400).json({ error: "Selecione a startup vinculada para o perfil STARTUP." });
-      return;
-    }
-    const startupExists = db.prepare("SELECT id FROM startups WHERE id = ? LIMIT 1").get(nextStartupId);
-    if (!startupExists) {
-      res.status(400).json({ error: "Startup selecionada n\xE3o encontrada." });
-      return;
-    }
-  } else {
-    nextStartupId = null;
-  }
-  let nextPasswordHash = String(existing.password_hash || "");
-  let passwordChanged = false;
-  if (typeof body.password === "string" && body.password.length > 0) {
-    if (body.password.length < MIN_PASSWORD_LENGTH) {
-      res.status(400).json({
-        error: `A nova senha deve conter no m\xEDnimo ${MIN_PASSWORD_LENGTH} caracteres.`
-      });
-      return;
-    }
-    nextPasswordHash = hashPassword(body.password);
-    passwordChanged = true;
-  }
-  const nextAvatar = computeInitialsFromName(nextName);
-  db.prepare(`
-    UPDATE participants
-    SET name = ?,
-        nickname = ?,
-        email = ?,
-        phone = ?,
-        role = ?,
-        startup_id = ?,
-        status = ?,
-        avatar = ?,
-        password_hash = ?
-    WHERE id = ?
-  `).run(
-    nextName,
-    nextNickname,
-    nextEmail,
-    nextPhone,
-    nextRole,
-    nextStartupId,
-    nextStatus,
-    nextAvatar,
-    nextPasswordHash,
-    id
-  );
-  if (passwordChanged || nextRole !== currentRole || nextStatus !== "Ativo") {
-    db.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(id);
-  }
-  const updated = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(id);
-  res.json(mapParticipantRow(updated));
-});
-app.delete("/api/admin/users/:id", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  if (req.authSession?.userId === id) {
-    res.status(400).json({ error: "Voc\xEA n\xE3o pode excluir a pr\xF3pria conta logada." });
-    return;
-  }
-  const existing = db.prepare("SELECT id, role FROM participants WHERE id = ? LIMIT 1").get(id);
-  if (!existing) {
-    res.status(404).json({ error: "Usu\xE1rio n\xE3o encontrado." });
-    return;
-  }
-  if (String(existing.role).toUpperCase() === "ADMIN" && countOtherActiveAdmins(id) === 0) {
-    res.status(400).json({
-      error: "N\xE3o \xE9 poss\xEDvel excluir o \xFAnico administrador ativo do sistema."
-    });
-    return;
-  }
-  db.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(id);
-  db.prepare("DELETE FROM participants WHERE id = ?").run(id);
-  res.json({ deleted: true, id });
-});
-app.post("/api/admin/participants/:id/disqualify", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const { reason, confirmed } = req.body || {};
-  const normalizedReason = typeof reason === "string" ? reason.trim().slice(0, 500) : "";
-  if (normalizedReason.length < 5) {
-    res.status(400).json({
-      error: "Informe uma justificativa administrativa obrigat\xF3ria (m\xEDnimo de 5 caracteres) para desclassifica\xE7\xE3o.",
-      code: "DISQUALIFICATION_REASON_REQUIRED"
-    });
-    return;
-  }
-  if (confirmed !== true) {
-    res.status(400).json({
-      error: "A desclassifica\xE7\xE3o exige confirma\xE7\xE3o administrativa expl\xEDcita.",
-      code: "DISQUALIFICATION_CONFIRMATION_REQUIRED"
-    });
-    return;
-  }
-  const targetRow = db.prepare("SELECT * FROM participants WHERE id = ? AND UPPER(role) = 'PARTICIPANT' LIMIT 1").get(id);
-  if (!targetRow) {
-    res.status(404).json({ error: "Participante n\xE3o encontrado." });
-    return;
-  }
-  if (String(targetRow.status) === "Desclassificado") {
-    res.status(409).json({
-      error: "Este participante j\xE1 est\xE1 desclassificado.",
-      code: "ALREADY_DISQUALIFIED"
-    });
-    return;
-  }
-  const adminActor = req.authSession?.email || req.authSession?.userId || "admin";
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    db.prepare(
-      `UPDATE participants
-       SET status = 'Desclassificado',
-           disqualified_at = ?,
-           disqualified_by = ?,
-           disqualification_reason = ?
-       WHERE id = ? AND UPPER(role) = 'PARTICIPANT'`
-    ).run(nowIso, adminActor, normalizedReason, id);
-    db.exec("COMMIT;");
-  } catch (err) {
-    try {
-      db.exec("ROLLBACK;");
-    } catch {
-    }
-    throw err;
-  }
-  recalculateRankingsInDb();
-  revalidateActiveHomologationsInDb(
-    db,
-    `Desclassifica\xE7\xE3o administrativa de ${String(targetRow.name)}`
-  );
-  const updatedRow = db.prepare("SELECT * FROM participants WHERE id = ? LIMIT 1").get(id);
-  res.json({
-    ok: true,
-    participant: mapParticipantRow(updatedRow),
-    publicRanking: getPublicRankingFromDb(),
-    dailyRankings: getDailyRankingsFromDb(db)
-  });
-});
-app.get("/api/homologations", requireAdmin, (_req, res) => {
-  const rows = db.prepare("SELECT * FROM winner_homologations ORDER BY homologated_at_ms DESC").all().map(mapHomologationRow);
-  const generalSnapshot = computeHomologationSnapshot(db, "GERAL", null);
-  const dailySnapshots = DAILY_AWARD_DAYS.map((day) => ({
-    eventDate: day.eventDate,
-    dayLabel: day.dayLabel,
-    ...computeHomologationSnapshot(db, "DIARIO", day.eventDate)
-  }));
-  res.json({
-    homologations: rows,
-    snapshots: {
-      general: generalSnapshot,
-      daily: dailySnapshots
-    }
-  });
-});
-app.post("/api/admin/homologations", requireAdmin, (req, res) => {
-  const { scope, eventDate, participantId, conferenceCompleted } = req.body || {};
-  if (scope !== "GERAL" && scope !== "DIARIO") {
-    res.status(400).json({
-      error: 'Escopo inv\xE1lido. Utilize "GERAL" ou "DIARIO".',
-      code: "INVALID_HOMOLOGATION_SCOPE"
-    });
-    return;
-  }
-  const normalizedEventDate = scope === "DIARIO" && typeof eventDate === "string" ? eventDate.trim() : null;
-  if (scope === "DIARIO" && !DAILY_AWARD_DAYS.some((d) => d.eventDate === normalizedEventDate)) {
-    res.status(400).json({
-      error: "Data do ranking di\xE1rio inv\xE1lida ou n\xE3o cadastrada no evento.",
-      code: "INVALID_EVENT_DATE"
-    });
-    return;
-  }
-  if (conferenceCompleted !== true) {
-    res.status(400).json({
-      error: "\xC9 obrigat\xF3rio confirmar que a confer\xEAncia das evid\xEAncias foi conclu\xEDda antes de homologar.",
-      code: "CONFERENCE_CONFIRMATION_REQUIRED"
-    });
-    return;
-  }
-  recalculateRankingsInDb();
-  const snapshot = computeHomologationSnapshot(db, scope, normalizedEventDate);
-  if (!snapshot.leader) {
-    res.status(400).json({
-      error: "N\xE3o h\xE1 participante eleg\xEDvel em 1\xBA lugar para homologa\xE7\xE3o neste ranking.",
-      code: "NO_ELIGIBLE_LEADER"
-    });
-    return;
-  }
-  if (participantId && participantId !== snapshot.leader.participantId) {
-    res.status(409).json({
-      error: "A classifica\xE7\xE3o mudou durante a confer\xEAncia: o participante informado n\xE3o \xE9 mais o atual 1\xBA colocado eleg\xEDvel. Atualize e confira o novo l\xEDder.",
-      code: "LEADER_CHANGED",
-      currentLeader: snapshot.leader
-    });
-    return;
-  }
-  const adminActor = req.authSession?.email || req.authSession?.userId || "admin";
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const newId = `hom-${scope.toLowerCase()}-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    if (scope === "GERAL") {
-      db.prepare(
-        `UPDATE winner_homologations
-         SET status = 'Invalidado',
-             invalidated_reason = COALESCE(invalidated_reason, 'Substitu\xEDda por nova homologa\xE7\xE3o administrativa'),
-             invalidated_at = COALESCE(invalidated_at, ?)
-         WHERE scope = 'GERAL' AND status = 'Homologado'`
-      ).run(nowIso);
-    } else {
-      db.prepare(
-        `UPDATE winner_homologations
-         SET status = 'Invalidado',
-             invalidated_reason = COALESCE(invalidated_reason, 'Substitu\xEDda por nova homologa\xE7\xE3o administrativa'),
-             invalidated_at = COALESCE(invalidated_at, ?)
-         WHERE scope = 'DIARIO' AND event_date = ? AND status = 'Homologado'`
-      ).run(nowIso, normalizedEventDate);
-    }
-    db.prepare(
-      `INSERT INTO winner_homologations (
-         id, scope, event_date, participant_id, participant_name, points, ranking_position,
-         evidence_summary_json, data_fingerprint, homologated_by, homologated_at, homologated_at_ms, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Homologado')`
-    ).run(
-      newId,
-      scope,
-      normalizedEventDate,
-      snapshot.leader.participantId,
-      snapshot.leader.participantName,
-      snapshot.leader.points,
-      snapshot.leader.position,
-      JSON.stringify(snapshot.evidenceSummary),
-      snapshot.dataFingerprint,
-      adminActor,
-      nowIso,
-      nowMs
-    );
-    db.exec("COMMIT;");
-  } catch (err) {
-    try {
-      db.exec("ROLLBACK;");
-    } catch {
-    }
-    throw err;
-  }
-  const createdRow = db.prepare("SELECT * FROM winner_homologations WHERE id = ? LIMIT 1").get(newId);
-  res.status(201).json({
-    ok: true,
-    homologation: mapHomologationRow(createdRow),
-    homologations: db.prepare("SELECT * FROM winner_homologations ORDER BY homologated_at_ms DESC").all().map(mapHomologationRow)
-  });
-});
-app.get("/api/ranking/daily", (req, res) => {
-  const session = resolveSessionFromRequest(req);
-  res.json(getDailyRankingsFromDb(db, { currentUserId: session?.userId }));
-});
-app.get("/api/admin/daily-awards", requireAdmin, (_req, res) => {
-  res.json(getDailyRankingsFromDb(db));
-});
-app.get("/api/admin/metrics", requireAdmin, (_req, res) => {
-  res.json(getAdminMetricsFromDb());
-});
-app.get("/api/admin/settings", (_req, res) => {
-  const row = db.prepare("SELECT * FROM event_settings WHERE id = 1").get();
-  res.json(mapEventSettingsRow(row));
-});
-app.put("/api/admin/settings", requireAdmin, (req, res) => {
-  const row = db.prepare("SELECT * FROM event_settings WHERE id = 1").get();
-  const current = mapEventSettingsRow(row);
-  const u = req.body;
-  const currentDefaultTimer = Number(row.default_mission_timer_minutes || 5);
-  const defaultTimer = u.defaultMissionTimerMinutes !== void 0 ? Math.max(
-    MIN_MISSION_TIMER_MINUTES,
-    Math.min(MAX_MISSION_TIMER_MINUTES, Math.trunc(Number(u.defaultMissionTimerMinutes)))
-  ) : currentDefaultTimer;
-  if (defaultTimer !== currentDefaultTimer && hasActiveInProgressTimerForDefaultMissionsInDb(db)) {
-    res.status(409).json({
-      error: "H\xE1 participante(s) com cron\xF4metro em andamento em miss\xE3o oficial que utiliza o tempo padr\xE3o global. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo padr\xE3o.",
-      code: "MISSION_TIMER_IN_PROGRESS"
-    });
-    return;
-  }
-  db.prepare(`
-    UPDATE event_settings
-    SET event_name = ?, dates = ?, location = ?, city = ?,
-        description = ?, active_period = ?, scoring_rules_json = ?,
-        tie_breaker_criteria_json = ?, rewards_enabled = ?, rewards_description = ?,
-        default_mission_timer_minutes = ?
-    WHERE id = 1
-  `).run(
-    u.eventName ?? current.eventName,
-    u.dates ?? current.dates,
-    u.location ?? current.location,
-    u.city ?? current.city,
-    u.description ?? current.description,
-    u.activePeriod ?? current.activePeriod,
-    JSON.stringify(u.scoringRules ?? current.scoringRules),
-    JSON.stringify(u.tieBreakerCriteria ?? current.tieBreakerCriteria),
-    u.rewardsEnabled ?? current.rewardsEnabled ? 1 : 0,
-    u.rewardsDescription ?? current.rewardsDescription,
-    defaultTimer
-  );
-  const updated = db.prepare("SELECT * FROM event_settings WHERE id = 1").get();
-  res.json(mapEventSettingsRow(updated));
-});
-app.get("/api/admin/timers", requireAdmin, (_req, res) => {
-  const settingsRow = db.prepare("SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 LIMIT 1").get();
-  const defaultTimerMinutes = Number(settingsRow?.default_mission_timer_minutes || 5);
-  const missionsRows = db.prepare(
-    "SELECT id, title, sequence_order, timer_minutes FROM missions WHERE active = 1 ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-  ).all();
-  res.json({
-    defaultTimerMinutes,
-    minMinutes: MIN_MISSION_TIMER_MINUTES,
-    maxMinutes: MAX_MISSION_TIMER_MINUTES,
-    missions: missionsRows.map((m) => ({
-      id: m.id,
-      title: m.title,
-      sequenceOrder: m.sequence_order,
-      timerMinutes: m.timer_minutes !== null ? Number(m.timer_minutes) : null,
-      effectiveTimerMinutes: m.timer_minutes !== null ? Number(m.timer_minutes) : defaultTimerMinutes,
-      source: m.timer_minutes !== null ? "individual" : "global"
-    }))
-  });
-});
-app.put("/api/admin/timers", requireAdmin, (req, res) => {
-  const body = req.body;
-  db.exec("BEGIN IMMEDIATE TRANSACTION;");
-  try {
-    const nowMs = Date.now();
-    if (body.defaultTimerMinutes !== void 0) {
-      const defMin = Math.trunc(Number(body.defaultTimerMinutes));
-      if (isNaN(defMin) || defMin < MIN_MISSION_TIMER_MINUTES || defMin > MAX_MISSION_TIMER_MINUTES) {
-        db.exec("ROLLBACK;");
-        res.status(400).json({
-          error: `O tempo padr\xE3o deve ser um n\xFAmero inteiro entre ${MIN_MISSION_TIMER_MINUTES} e ${MAX_MISSION_TIMER_MINUTES} minutos.`
-        });
-        return;
-      }
-      const settingsRowCurrent = db.prepare("SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 LIMIT 1").get();
-      const currentDef = Number(settingsRowCurrent?.default_mission_timer_minutes || 5);
-      if (defMin !== currentDef && hasActiveInProgressTimerForDefaultMissionsInDb(db, nowMs)) {
-        db.exec("ROLLBACK;");
-        res.status(409).json({
-          error: "H\xE1 participante(s) com cron\xF4metro em andamento em miss\xE3o oficial que utiliza o tempo padr\xE3o global. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar o tempo padr\xE3o.",
-          code: "MISSION_TIMER_IN_PROGRESS"
-        });
-        return;
-      }
-      db.prepare(
-        "UPDATE event_settings SET default_mission_timer_minutes = ? WHERE id = 1"
-      ).run(defMin);
-    }
-    if (body.missionTimers && typeof body.missionTimers === "object") {
-      const updateMissionTimer = db.prepare("UPDATE missions SET timer_minutes = ? WHERE id = ?");
-      for (const [mId, val] of Object.entries(body.missionTimers)) {
-        const mMission = db.prepare("SELECT id, title, sequence_order, timer_minutes FROM missions WHERE id = ?").get(mId);
-        if (!mMission) continue;
-        const isOfficial = mMission.sequence_order !== null && mMission.sequence_order !== void 0;
-        const currentVal = mMission.timer_minutes;
-        const targetVal = val === null || val === void 0 || String(val) === "" ? null : Math.trunc(Number(val));
-        if (isOfficial && targetVal !== currentVal && hasActiveInProgressTimerForMissionInDb(db, mId, nowMs)) {
-          db.exec("ROLLBACK;");
-          res.status(409).json({
-            error: `H\xE1 participante(s) com o cron\xF4metro da miss\xE3o "${mMission.title}" em andamento neste momento. Aguarde a conclus\xE3o ou expira\xE7\xE3o antes de alterar este tempo.`,
-            code: "MISSION_TIMER_IN_PROGRESS"
-          });
-          return;
-        }
-        if (targetVal === null) {
-          updateMissionTimer.run(null, mId);
-        } else {
-          if (isNaN(targetVal) || targetVal < MIN_MISSION_TIMER_MINUTES || targetVal > MAX_MISSION_TIMER_MINUTES) {
-            db.exec("ROLLBACK;");
-            res.status(400).json({
-              error: `O tempo individual da miss\xE3o ${mId} deve estar entre ${MIN_MISSION_TIMER_MINUTES} e ${MAX_MISSION_TIMER_MINUTES} minutos (ou nulo para herdar o padr\xE3o global).`
-            });
-            return;
-          }
-          updateMissionTimer.run(targetVal, mId);
-        }
-      }
-    }
-    db.exec("COMMIT;");
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
-  const settingsRow = db.prepare("SELECT default_mission_timer_minutes FROM event_settings WHERE id = 1 LIMIT 1").get();
-  const defaultTimerMinutes = Number(settingsRow?.default_mission_timer_minutes || 5);
-  const missionsRows = db.prepare(
-    "SELECT id, title, sequence_order, timer_minutes FROM missions WHERE active = 1 ORDER BY CASE WHEN sequence_order IS NOT NULL THEN 0 ELSE 1 END, sequence_order ASC, rowid ASC"
-  ).all();
-  res.json({
-    success: true,
-    message: "Configura\xE7\xF5es de cron\xF4metro atualizadas com sucesso!",
-    defaultTimerMinutes,
-    minMinutes: MIN_MISSION_TIMER_MINUTES,
-    maxMinutes: MAX_MISSION_TIMER_MINUTES,
-    missions: missionsRows.map((m) => ({
-      id: m.id,
-      title: m.title,
-      sequenceOrder: m.sequence_order,
-      timerMinutes: m.timer_minutes !== null ? Number(m.timer_minutes) : null,
-      effectiveTimerMinutes: m.timer_minutes !== null ? Number(m.timer_minutes) : defaultTimerMinutes,
-      source: m.timer_minutes !== null ? "individual" : "global"
-    }))
-  });
-});
-app.get("/api/admin/governance", requireAdmin, (_req, res) => {
-  const rows = db.prepare("SELECT * FROM governance_plans ORDER BY code ASC").all();
-  res.json(rows.map(mapGovernancePlanRow));
-});
-app.put("/api/admin/governance/:id", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const row = db.prepare("SELECT * FROM governance_plans WHERE id = ?").get(id);
-  if (!row) {
-    res.status(404).json({ error: "Plano de governan\xE7a n\xE3o encontrado" });
-    return;
-  }
-  const current = mapGovernancePlanRow(row);
-  const u = req.body;
-  db.prepare(`
-    UPDATE governance_plans
-    SET name = ?, objective = ?, description = ?, responsible = ?,
-        indicators = ?, status = ?, related_documents_json = ?
-    WHERE id = ?
-  `).run(
-    u.name ?? current.name,
-    u.objective ?? current.objective,
-    u.description ?? current.description,
-    u.responsible ?? current.responsible,
-    u.indicators ?? current.indicators,
-    u.status ?? current.status,
-    JSON.stringify(u.relatedDocuments ?? current.relatedDocuments),
-    id
-  );
-  const rows = db.prepare("SELECT * FROM governance_plans ORDER BY code ASC").all();
-  res.json(rows.map(mapGovernancePlanRow));
-});
-app.use("/api", (_req, res) => {
-  res.status(404).json({ error: "Endpoint da API n\xE3o encontrado.", code: "API_NOT_FOUND" });
-});
+app.use("/api", apiNotFoundHandler);
 var DIST_DIR = [
   path5.resolve(SERVER_ENTRY_DIR, "dist"),
   path5.resolve(SERVER_ENTRY_DIR, "..", "dist"),
   path5.resolve(process.cwd(), "dist")
-].find((dir) => fs4.existsSync(path5.join(dir, "index.html"))) || path5.resolve(process.cwd(), "dist");
+].find((dir) => fs6.existsSync(path5.join(dir, "index.html"))) || path5.resolve(process.cwd(), "dist");
 var DIST_INDEX_FILE = path5.join(DIST_DIR, "index.html");
-if (fs4.existsSync(DIST_INDEX_FILE)) {
+if (fs6.existsSync(DIST_INDEX_FILE)) {
   const staticGzipCache = /* @__PURE__ */ new Map();
   app.use((req, res, next) => {
     if (req.method !== "GET" && req.method !== "HEAD") {
@@ -8338,12 +18367,12 @@ if (fs4.existsSync(DIST_INDEX_FILE)) {
     }
     const normalizedRel = req.path.replace(/^\/+/, "");
     const fullPath = path5.resolve(DIST_DIR, normalizedRel);
-    if (!fullPath.startsWith(DIST_DIR) || !fs4.existsSync(fullPath)) {
+    if (!fullPath.startsWith(DIST_DIR) || !fs6.existsSync(fullPath)) {
       next();
       return;
     }
     try {
-      const stat = fs4.statSync(fullPath);
+      const stat = fs6.statSync(fullPath);
       if (!stat.isFile() || stat.size < 1024) {
         next();
         return;
@@ -8352,7 +18381,7 @@ if (fs4.existsSync(DIST_INDEX_FILE)) {
       if (!entry || entry.mtimeMs !== stat.mtimeMs) {
         const ext = path5.extname(fullPath).toLowerCase();
         const contentType = ext === ".js" ? "application/javascript; charset=utf-8" : ext === ".css" ? "text/css; charset=utf-8" : ext === ".svg" ? "image/svg+xml" : ext === ".json" ? "application/json; charset=utf-8" : "text/html; charset=utf-8";
-        const compressed = zlib.gzipSync(fs4.readFileSync(fullPath));
+        const compressed = zlib.gzipSync(fs6.readFileSync(fullPath));
         entry = { mtimeMs: stat.mtimeMs, contentType, compressed };
         if (staticGzipCache.size < 100) {
           staticGzipCache.set(fullPath, entry);
@@ -8378,7 +18407,7 @@ if (fs4.existsSync(DIST_INDEX_FILE)) {
     }
   });
   app.use(
-    express.static(DIST_DIR, {
+    express2.static(DIST_DIR, {
       index: "index.html",
       setHeaders: (res, filePath) => {
         if (filePath.includes(`${path5.sep}assets${path5.sep}`)) {
@@ -8400,42 +18429,77 @@ if (fs4.existsSync(DIST_INDEX_FILE)) {
     res.sendFile(DIST_INDEX_FILE);
   });
 }
-app.use(
-  (err, _req, res, next) => {
-    if (res.headersSent) {
-      next(err);
-      return;
-    }
-    const status = typeof err?.status === "number" && err.status >= 400 && err.status < 600 ? err.status : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
-    const code = err?.code === "CORS_ORIGIN_FORBIDDEN" ? "CORS_ORIGIN_FORBIDDEN" : err?.type === "entity.too.large" || status === 413 ? "FILE_TOO_LARGE" : err?.type === "entity.parse.failed" ? "INVALID_JSON_PAYLOAD" : status >= 500 ? "INTERNAL_SERVER_ERROR" : String(err?.code || "REQUEST_ERROR");
-    const safeMessage = code === "CORS_ORIGIN_FORBIDDEN" ? "Origem n\xE3o autorizada pela pol\xEDtica de CORS." : code === "FILE_TOO_LARGE" ? "O arquivo ou payload excede o limite m\xE1ximo permitido." : code === "INVALID_JSON_PAYLOAD" ? "Corpo da requisi\xE7\xE3o JSON inv\xE1lido." : status >= 500 ? "Erro interno no servidor. Tente novamente em instantes." : String(err?.message || "N\xE3o foi poss\xEDvel processar a requisi\xE7\xE3o.");
-    if (status >= 500) {
-      console.error(`[API Error] status=${status} code=${code} message=${err?.message || "unknown"}`);
-    }
-    res.status(status).json({
-      error: safeMessage,
-      code
-    });
-  }
-);
-var server = app.listen(PORT);
+app.use(globalApiErrorHandler);
+var server = null;
 var dailyCloseTimer = null;
-server.on("listening", () => {
-  console.log(`[API + SQLite + RBAC] Servidor Express rodando em http://localhost:${PORT}`);
-  console.log(`[API + SQLite + RBAC] Arquivo SQLite ativo: ${DB_FILE_PATH}`);
-  dailyCloseTimer = setInterval(() => {
-    if (isShuttingDown) return;
+var isDailyCloseRunning = false;
+var inFlightDailyClosePromise = null;
+function triggerDailyCloseTick() {
+  if (isShuttingDown || isDailyCloseRunning) {
+    return inFlightDailyClosePromise || Promise.resolve();
+  }
+  isDailyCloseRunning = true;
+  const runPromise = (async () => {
     try {
-      const { closedDates } = ensureDailyRankingsClosedUpTo(db);
+      const repo = getRankingHomologationRepository();
+      const { closedDates } = await repo.ensureDailyRankingsClosedUpTo();
       if (closedDates.length > 0) {
-        console.log(`[DailyRanking] Encerramento autom\xE1tico conclu\xEDdo para: ${closedDates.join(", ")}`);
+        console.log(
+          `[DailyRanking:${repo.driver}] Encerramento autom\xE1tico conclu\xEDdo para: ${closedDates.join(", ")}`
+        );
       }
     } catch (err) {
       console.error("[DailyRanking] Erro na rotina autom\xE1tica de encerramento di\xE1rio:", err);
+    } finally {
+      isDailyCloseRunning = false;
+      inFlightDailyClosePromise = null;
     }
-  }, 15e3);
-  dailyCloseTimer.unref();
-});
+  })();
+  inFlightDailyClosePromise = runPromise;
+  return runPromise;
+}
+async function startHttpServer() {
+  if (!isSqliteDriver()) {
+    try {
+      const health = await checkPgHealth(getPgPool());
+      if (!health.ok) {
+        throw new Error("PostgreSQL healthcheck retornou ok=false");
+      }
+      console.log(
+        `[API + PostgreSQL + RBAC] Conex\xE3o PostgreSQL validada (db=${health.database}, latency=${health.latencyMs}ms)`
+      );
+    } catch (err) {
+      console.error(
+        "[API + PostgreSQL + RBAC] Falha cr\xEDtica ao conectar no PostgreSQL. Inicializa\xE7\xE3o abortada.",
+        err
+      );
+      process.exit(1);
+    }
+  }
+  const httpServer = app.listen(PORT);
+  server = httpServer;
+  httpServer.on("listening", () => {
+    console.log(`[API + RBAC] Servidor Express rodando em http://localhost:${PORT}`);
+    if (isSqliteDriver()) {
+      console.log(`[API + SQLite + RBAC] Arquivo SQLite ativo: ${DB_FILE_PATH}`);
+    }
+    dailyCloseTimer = setInterval(() => {
+      void triggerDailyCloseTick();
+    }, 15e3);
+    dailyCloseTimer.unref();
+  });
+  httpServer.on("error", (err) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(
+        `[API + RBAC] Erro EADDRINUSE: A porta ${PORT} j\xE1 est\xE1 em uso por outra inst\xE2ncia do servidor.`
+      );
+    } else {
+      console.error(`[API + RBAC] Falha ao iniciar o servidor HTTP na porta ${PORT}:`, err);
+    }
+    process.exitCode = 1;
+  });
+}
+void startHttpServer();
 var GRACEFUL_SHUTDOWN_TIMEOUT_MS = 1e4;
 function gracefulShutdown(signal) {
   if (isShuttingDown) return;
@@ -8446,53 +18510,64 @@ function gracefulShutdown(signal) {
     dailyCloseTimer = null;
   }
   const forceTimer = setTimeout(() => {
-    console.error("[Shutdown] Timeout de encerramento atingido. Finalizando com fechamento do SQLite.");
+    console.error("[Shutdown] Timeout de encerramento atingido. Finalizando recursos de banco.");
     try {
-      closeDatabaseGracefully();
+      if (isSqliteDriver()) {
+        closeDatabaseGracefully();
+      }
     } finally {
       process.exit(1);
     }
   }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
   forceTimer.unref();
-  server.close((closeErr) => {
+  const finalize = async (closeErr) => {
     let exitCode = 0;
     if (closeErr) {
       console.error("[Shutdown] Erro ao encerrar servidor HTTP:", closeErr);
       exitCode = 1;
     }
     try {
-      ensureDailyRankingsClosedUpTo(db);
+      if (inFlightDailyClosePromise) {
+        await inFlightDailyClosePromise;
+      }
+      const repo = getRankingHomologationRepository();
+      await repo.ensureDailyRankingsClosedUpTo();
     } catch (err) {
       console.error("[Shutdown] Erro ao verificar snapshots di\xE1rios no encerramento:", err);
     }
-    const dbCloseResult = closeDatabaseGracefully();
-    if (!dbCloseResult.closed) {
-      exitCode = 1;
+    if (isSqliteDriver()) {
+      const dbCloseResult = closeDatabaseGracefully();
+      if (!dbCloseResult.closed) {
+        exitCode = 1;
+      }
+      clearTimeout(forceTimer);
+      console.log(
+        `[Shutdown] Encerramento conclu\xEDdo (driver=sqlite, wal_checkpoint=${dbCloseResult.checkpointed}, db_closed=${dbCloseResult.closed}).`
+      );
+    } else {
+      const pgCloseResult = await closePgPoolGracefully();
+      if (!pgCloseResult.closed) {
+        exitCode = 1;
+      }
+      clearTimeout(forceTimer);
+      console.log(
+        `[Shutdown] Encerramento conclu\xEDdo (driver=postgres, pool_closed=${pgCloseResult.closed}).`
+      );
     }
-    clearTimeout(forceTimer);
-    console.log(
-      `[Shutdown] Encerramento conclu\xEDdo (wal_checkpoint=${dbCloseResult.checkpointed}, db_closed=${dbCloseResult.closed}).`
-    );
     process.exit(exitCode);
-  });
+  };
+  if (server) {
+    server.close((closeErr) => {
+      void finalize(closeErr);
+    });
+  } else {
+    void finalize();
+  }
 }
 process.once("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.once("SIGINT", () => gracefulShutdown("SIGINT"));
-server.on("error", (err) => {
-  if (err.code === "EADDRINUSE") {
-    console.error(
-      `[API + SQLite + RBAC] Erro EADDRINUSE: A porta ${PORT} j\xE1 est\xE1 em uso por outra inst\xE2ncia do servidor.`
-    );
-    console.error(
-      `[API + SQLite + RBAC] Encerre o processo que ocupa a porta ${PORT} ou defina outra porta na vari\xE1vel PORT.`
-    );
-  } else {
-    console.error(`[API + SQLite + RBAC] Falha ao iniciar o servidor HTTP na porta ${PORT}:`, err);
-  }
-  process.exitCode = 1;
-});
 export {
-  normalizeAndValidateBrazilianPhone,
+  normalizeAndValidateBrazilianPhone2 as normalizeAndValidateBrazilianPhone,
   registerParticipantInDb,
   resetParticipantPasswordInDb,
   submitEvidenceBatchInDb,

@@ -476,20 +476,48 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     );
 
     if (res.ok) {
+      const confirmedStatus = res.data?.status;
+      if (confirmedStatus !== 'Em andamento') {
+        const mismatchError =
+          'O servidor não confirmou o início da missão. Reinicie o servidor da API ou tente novamente.';
+        notify('Não Foi Possível Iniciar', mismatchError, 'error');
+        await syncFromSqliteOrMemory({ preserveStateOnError: true });
+        return {
+          ok: false,
+          error: mismatchError,
+          errorCode: 'START_NOT_CONFIRMED',
+          status: res.status,
+        };
+      }
+
       missionService.updateMissionStatus(missionId, 'Em andamento');
-      await syncFromSqliteOrMemory();
+      setMissions((prev) =>
+        prev.map((m) =>
+          m.id === missionId
+            ? {
+                ...m,
+                ...(res.data || {}),
+                status: 'Em andamento',
+              }
+            : m
+        )
+      );
+      await syncFromSqliteOrMemory({ preserveStateOnError: true });
       const target = missions.find((m) => m.id === missionId);
       if (target) {
+        const usesTimer = eventSettings.timersEnabled !== false && target.timerEnabled !== false;
         notify(
           'Missão Iniciada',
-          `Cronômetro iniciado para "${target.title}". Realize a atividade e clique em "Enviar Evidência" quando concluir.`,
-          'info'
+          usesTimer
+            ? `Cronômetro iniciado para "${target.title}". Realize a atividade e envie sua evidência quando concluir.`
+            : `Missão "${target.title}" iniciada! Siga as instruções e envie sua evidência quando concluir.`,
+          'success'
         );
       }
       return { ok: true, status: res.status };
     }
 
-    await syncFromSqliteOrMemory();
+    await syncFromSqliteOrMemory({ preserveStateOnError: true });
     const errorCode = res.data?.errorCode;
     const isTimerConflict = res.status === 409 || errorCode === 'ACTIVE_TIMER_CONFLICT';
     notify(

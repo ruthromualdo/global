@@ -58,9 +58,9 @@ function isScheduledMissionLocked(
 /**
  * Determina se os controles inline de envio de evidência (câmera, arquivo, texto e botão enviar)
  * devem ser exibidos no card da missão atual.
- * - Missões sem cronômetro (`timerEnabled === false`): exibe diretamente quando 'Disponível' (ou 'Em andamento'),
- *   respeitando bloqueio por horário (`availableFrom`) e desclassificação.
- * - Missões com cronômetro (`timerEnabled !== false`): exige status 'Em andamento' (comportamento padrão preservado).
+ * - Fluxo sequencial guiado: os controles de envio só aparecem após o participante clicar em
+ *   "Iniciar missão" (status === 'Em andamento'), tanto em eventos sem cronômetro quanto com
+ *   cronômetro, respeitando bloqueio por horário (`availableFrom`) e desclassificação.
  */
 export function canRenderInlineEvidenceControls(
   mission: Pick<Mission, 'status' | 'timerEnabled' | 'availableFrom'>,
@@ -77,9 +77,6 @@ export function canRenderInlineEvidenceControls(
   }
   if (isScheduledMissionLocked(mission, nowMs)) {
     return false;
-  }
-  if (mission.timerEnabled === false) {
-    return mission.status === 'Disponível' || mission.status === 'Em andamento';
   }
   return mission.status === 'Em andamento';
 }
@@ -224,6 +221,7 @@ export const MissionsCenterPage: React.FC = () => {
   const [isUploadingEvidence, setIsUploadingEvidence] = useState(false);
   const [isInlineCameraOpen, setIsInlineCameraOpen] = useState(false);
   const [startingMissionId, setStartingMissionId] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
   const [previewModal, setPreviewModal] = useState<{ url: string; fileName: string } | null>(null);
   const [loadingEvidenceId, setLoadingEvidenceId] = useState<string | null>(null);
   const [showCompletedHistory, setShowCompletedHistory] = useState(false);
@@ -483,12 +481,17 @@ export const MissionsCenterPage: React.FC = () => {
   // Todas as missões oficiais ativas do evento atual
   const allOfficialMissions = circuitEvaluation.officialMissions;
 
+  // Política de cronômetros por evento (evento atual desativado; eventos futuros podem reativar)
+  const isEventTimersEnabled = eventSettings?.timersEnabled !== false;
+  const isMissionTimerActive = (m: Pick<Mission, 'timerEnabled'>): boolean =>
+    isEventTimersEnabled && m.timerEnabled !== false;
+
   // Missão atualmente em execução no cronômetro global (em qualquer trilha ativa com cronômetro habilitado)
   const globalRunningMission =
     allOfficialMissions.find(
-      (m) => m.timerEnabled !== false && m.status === 'Em andamento' && !m.isExpired
+      (m) => isMissionTimerActive(m) && m.status === 'Em andamento' && !m.isExpired
     ) || null;
-  const hasAnyTimedVisibleMission = visibleMissions.some((m) => m.timerEnabled !== false);
+  const hasAnyTimedVisibleMission = visibleMissions.some((m) => isMissionTimerActive(m));
 
   // Missões sequenciais da trilha selecionada (ou circuito único quando há apenas 1 organização)
   const sequentialMissions = (
@@ -515,6 +518,7 @@ export const MissionsCenterPage: React.FC = () => {
       return [];
     });
     setUploadError(null);
+    setStartError(null);
     setEvidenceText('');
   }, [currentMissionId]);
 
@@ -633,14 +637,13 @@ export const MissionsCenterPage: React.FC = () => {
       mission.sequenceOrder !== null && mission.sequenceOrder !== undefined;
     if (isOfficialMission && mission.status === 'Disponível') {
       if (startingMissionId) return;
+      setStartError(null);
       setStartingMissionId(mission.id);
       try {
         const res = await startMission(mission.id);
-        if (res.ok) {
-          notify(
-            'Missão iniciada!',
-            'Missão iniciada! Confira as instruções e envie sua evidência.',
-            'success'
+        if (!res.ok) {
+          setStartError(
+            res.error || 'Não foi possível iniciar a missão agora. Tente novamente em instantes.'
           );
         }
       } finally {
@@ -1054,7 +1057,11 @@ export const MissionsCenterPage: React.FC = () => {
                   <span className="w-7 h-7 rounded-full bg-tutu-lime text-white font-display font-bold text-xs flex items-center justify-center shrink-0">
                     2
                   </span>
-                  <Clock className="w-4 h-4 text-tutu-lime shrink-0" />
+                  {hasAnyTimedVisibleMission ? (
+                    <Clock className="w-4 h-4 text-tutu-lime shrink-0" />
+                  ) : (
+                    <Play className="w-4 h-4 text-tutu-lime shrink-0" />
+                  )}
                   <h3 className="font-display font-bold text-sm tracking-wide text-tutu-light uppercase">
                     Inicie e cumpra o desafio
                   </h3>
@@ -1066,7 +1073,7 @@ export const MissionsCenterPage: React.FC = () => {
                     </>
                   ) : (
                     <>
-                      Leia as <strong className="text-tutu-light font-semibold">instruções</strong>, realize a atividade proposta e prepare seu registro.
+                      Clique em <strong className="text-tutu-light font-semibold">Iniciar missão</strong>, siga as instruções e realize a atividade proposta.
                     </>
                   )}
                 </p>
@@ -1329,8 +1336,8 @@ export const MissionsCenterPage: React.FC = () => {
                 </button>
               </div>
             </div>
-          ) : currentMission.status === 'Disponível' && currentMission.timerEnabled !== false ? (
-            /* ESTADO 1 — MISSÃO COM CRONÔMETRO AGUARDANDO INÍCIO (limpo, essencial e intuitivo) */
+          ) : currentMission.status === 'Disponível' ? (
+            /* ESTADO 1 — EXIBIÇÃO DA EXPLICAÇÃO DA MISSÃO + BOTÃO "INICIAR MISSÃO" (sem controles de envio) */
             <div className="tutu-card p-6 sm:p-8 border-2 border-tutu-lime/60 shadow-lg transition-all duration-300 space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="px-3 py-1 rounded-full bg-tutu-secondary text-tutu-highlight text-xs font-bold uppercase tracking-wider">
@@ -1348,11 +1355,57 @@ export const MissionsCenterPage: React.FC = () => {
                 </h2>
               </div>
 
-              <div className="pt-2">
+              <div className="p-4 sm:p-5 rounded-2xl bg-tutu-dark border border-tutu-secondary space-y-3">
+                <div className="space-y-1.5">
+                  <span className="text-xs font-bold uppercase tracking-wider text-tutu-lime block">
+                    Explicação e Instruções
+                  </span>
+                  <p className="body-fluid text-tutu-light whitespace-pre-line">
+                    {currentMission.description}
+                  </p>
+                </div>
+
+                {currentMission.completionCriteria && (
+                  <div className="pt-2.5 border-t border-tutu-secondary space-y-1">
+                    <span className="text-xs font-bold uppercase tracking-wider text-tutu-muted block">
+                      O que enviar para concluir
+                    </span>
+                    <p className="text-xs sm:text-sm text-tutu-muted leading-relaxed">
+                      {currentMission.completionCriteria}
+                    </p>
+                  </div>
+                )}
+
+                {currentMission.requiresEvidence && (
+                  <div className="pt-2.5 border-t border-tutu-secondary flex flex-wrap items-center gap-2 text-xs text-tutu-muted">
+                    <span className="font-bold uppercase tracking-wider text-tutu-highlight">
+                      Evidência exigida:
+                    </span>
+                    <span>
+                      {getEvidenceRequirementsLabel(
+                        currentMission.evidenceType,
+                        currentMission.maxVideoSeconds
+                      )}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {startError && (
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-xl bg-red-500/15 border border-red-400/40 text-red-700 text-xs sm:text-sm flex items-start gap-2.5"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{startError}</span>
+                </div>
+              )}
+
+              <div className="pt-1">
                 <button
                   type="button"
                   onClick={() => void handleActionClick(currentMission)}
-                  disabled={isDisqualifiedUser || startingMissionId === currentMission.id}
+                  disabled={isDisqualifiedUser || startingMissionId !== null}
                   className={`min-h-[54px] w-full sm:w-auto px-8 py-3.5 rounded-xl text-base font-bold flex items-center justify-center gap-2.5 transition-all shadow-md disabled:opacity-60 ${isDisqualifiedUser
                     ? 'alert-danger cursor-not-allowed'
                     : 'btn-tutu-lime'
@@ -1366,19 +1419,19 @@ export const MissionsCenterPage: React.FC = () => {
                   ) : startingMissionId === currentMission.id ? (
                     <>
                       <Loader2 className="w-5 h-5 shrink-0 animate-spin" />
-                      <span>Iniciando cronômetro...</span>
+                      <span>Iniciando missão...</span>
                     </>
                   ) : (
                     <>
                       <Play className="w-5 h-5 shrink-0 fill-current" />
-                      <span>Iniciar cronômetro</span>
+                      <span>Iniciar missão</span>
                     </>
                   )}
                 </button>
               </div>
             </div>
           ) : (
-            /* ESTADO 2 — MISSÃO INICIADA (expandida no mesmo card com cronômetro, instruções e envio inline) */
+            /* ESTADO 2 — MISSÃO INICIADA (expandida no mesmo card com instruções, envio inline e cronômetro opcional) */
             <div className="tutu-card p-6 sm:p-8 space-y-6 border-2 border-tutu-lime shadow-xl relative overflow-hidden transition-all duration-300">
               {/* 1 e 2. Cabeçalho: Startup + Nome da Missão + Status */}
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1398,8 +1451,8 @@ export const MissionsCenterPage: React.FC = () => {
                 <MissionStatusBadge status={currentMission.status} />
               </div>
 
-              {/* 3. Cronômetro em execução (exibido apenas quando a missão utiliza cronômetro) */}
-              {currentMission.timerEnabled !== false && (
+              {/* 3. Cronômetro em execução (exibido apenas quando o evento e a missão utilizam cronômetro) */}
+              {isMissionTimerActive(currentMission) && (
                 <MissionTimer
                   status={currentMission.status}
                   startedAtMs={currentMission.startedAtMs}

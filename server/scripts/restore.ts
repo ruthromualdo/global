@@ -8,10 +8,25 @@ import { resolveSafeEvidenceFilePath } from '../db/evidenceStorage';
 
 const __filename = fileURLToPath(import.meta.url);
 
+const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/i;
+
+export function normalizeSha256Hex(raw: unknown, label: string): string {
+  if (typeof raw !== 'string') {
+    throw new Error(`Hash SHA-256 inválido ou ausente para ${label}.`);
+  }
+  const trimmed = raw.trim();
+  if (!SHA256_HEX_REGEX.test(trimmed)) {
+    throw new Error(
+      `Hash SHA-256 malformado para ${label} (esperado hexadecimal de 64 caracteres).`
+    );
+  }
+  return trimmed.toLowerCase();
+}
+
 function sha256File(filePath: string): string {
   const hash = crypto.createHash('sha256');
   hash.update(fs.readFileSync(filePath));
-  return hash.digest('hex');
+  return hash.digest('hex').toLowerCase();
 }
 
 /**
@@ -50,10 +65,11 @@ export function restoreConsistentBackup(options: {
     throw new Error(`Arquivo de banco ausente no backup: ${backupDbPath}`);
   }
 
+  const expectedDbSha = normalizeSha256Hex(manifest.database.sha256, 'banco no manifesto');
   const actualDbSha = sha256File(backupDbPath);
-  if (actualDbSha !== manifest.database.sha256) {
+  if (actualDbSha !== expectedDbSha) {
     throw new Error(
-      `SHA-256 do banco no backup não confere com o manifesto (esperado=${manifest.database.sha256}, obtido=${actualDbSha}).`
+      `SHA-256 do banco no backup não confere com o manifesto (esperado=${expectedDbSha}, obtido=${actualDbSha}).`
     );
   }
 
@@ -71,18 +87,25 @@ export function restoreConsistentBackup(options: {
   }
 
   // Verifica todas as evidências do manifesto antes de restaurar
-  for (const ev of manifest.evidences) {
-    const srcEvPath = path.join(backupDir, ev.relativePath);
+  const verifiedEvidences = manifest.evidences.map((ev) => {
+    const evRelativePath = ev.relativePath || path.join('evidences', path.basename(ev.storedName));
+    const expectedEvSha = normalizeSha256Hex(ev.sha256, `evidência ${evRelativePath}`);
+    const srcEvPath = path.join(backupDir, evRelativePath);
     if (!fs.existsSync(srcEvPath)) {
-      throw new Error(`Arquivo de evidência ausente no backup: ${ev.relativePath}`);
+      throw new Error(`Arquivo de evidência ausente no backup: ${evRelativePath}`);
     }
     const evSha = sha256File(srcEvPath);
-    if (evSha !== ev.sha256) {
+    if (evSha !== expectedEvSha) {
       throw new Error(
-        `SHA-256 divergente na evidência ${ev.relativePath} (esperado=${ev.sha256}, obtido=${evSha}).`
+        `SHA-256 divergente na evidência ${evRelativePath} (esperado=${expectedEvSha}, obtido=${evSha}).`
       );
     }
-  }
+    return {
+      storedName: ev.storedName,
+      srcEvPath,
+      expectedEvSha,
+    };
+  });
 
   if (fs.existsSync(targetDbPath) && !overwrite) {
     throw new Error(
@@ -103,16 +126,15 @@ export function restoreConsistentBackup(options: {
 
   fs.copyFileSync(backupDbPath, targetDbPath);
   const restoredDbSha = sha256File(targetDbPath);
-  if (restoredDbSha !== manifest.database.sha256) {
+  if (restoredDbSha !== expectedDbSha) {
     throw new Error('Falha de integridade após copiar banco restaurado.');
   }
 
-  for (const ev of manifest.evidences) {
-    const srcEvPath = path.join(backupDir, ev.relativePath);
+  for (const ev of verifiedEvidences) {
     const destEvPath = resolveSafeEvidenceFilePath(ev.storedName, targetEvidenceDir);
-    fs.copyFileSync(srcEvPath, destEvPath);
+    fs.copyFileSync(ev.srcEvPath, destEvPath);
     const restoredEvSha = sha256File(destEvPath);
-    if (restoredEvSha !== ev.sha256) {
+    if (restoredEvSha !== ev.expectedEvSha) {
       throw new Error(`Falha de integridade após restaurar evidência ${ev.storedName}.`);
     }
   }

@@ -14,6 +14,12 @@
     "server": "tsx server/index.ts",
     "start": "NODE_ENV=production node server.js",
     "setup:admin": "tsx server/scripts/createAdmin.ts",
+    "typecheck:server": "tsc -p tsconfig.server.json --noEmit",
+    "db:backup:sqlite": "tsx server/scripts/backup.ts",
+    "db:migrate:pg": "tsx server/db/migratePg.ts",
+    "db:migrate:pg:status": "tsx server/db/migratePg.ts --status",
+    "db:import:pg:dry-run": "tsx server/scripts/migrate_sqlite_to_pg.ts --dry-run",
+    "db:import:pg": "tsx server/scripts/migrate_sqlite_to_pg.ts",
     "build:server": "esbuild server/index.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=server.js",
     "build": "tsc && vite build && npm run build:server",
     "preview": "vite preview"
@@ -22,6 +28,7 @@
     "cors": "^2.8.5",
     "express": "^4.21.2",
     "lucide-react": "^0.468.0",
+    "pg": "^8.23.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.28.0",
@@ -30,6 +37,7 @@
   "devDependencies": {
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.0",
+    "@types/pg": "^8.23.1",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
